@@ -163,6 +163,27 @@ class SessionLimitTests(unittest.TestCase):
             auth.record_success("shared")
         self.assertGreater(auth.retry_after("stranger"), 0)
 
+    def test_guesses_between_good_requests_from_a_shared_address_are_bounded(self) -> None:
+        from inferencedeck.auth import MAX_FAILURES, MAX_UNCLEARED_FAILURES
+
+        now = [0.0]
+        auth = AuthState(username="admin", token="secret", clock=lambda: now[0])
+        # An attacker behind the same NAT or proxy as a busy legitimate client.
+        shared = [f"10.0.0.{n}" for n in range(3)]
+        for client in shared:
+            guesses = 0
+            for _ in range(100):
+                auth.record_success(client)
+                for _ in range(MAX_FAILURES - 1):
+                    if not auth.retry_after(client):
+                        auth.record_failure(client)
+                        guesses += 1
+            self.assertEqual(guesses, MAX_UNCLEARED_FAILURES)
+        for client in shared:
+            self.assertGreater(auth.retry_after(client), 0)
+        now[0] += 301
+        self.assertEqual(auth.retry_after(shared[0]), 0)
+
     def test_known_good_clients_ride_out_a_global_lockout(self) -> None:
         from inferencedeck.auth import KNOWN_GOOD_SECONDS, MAX_FAILURES, MAX_GLOBAL_FAILURES
 
