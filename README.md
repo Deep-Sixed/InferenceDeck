@@ -877,6 +877,9 @@ is safe with several gateway processes on one machine:
 - If requests are still running when the wait runs out, nothing is stopped: the request
   that asked for the switch gets a 503 ("still serving …, try again shortly"). Stopping a
   busy server is only ever an explicit Release.
+- The profile is checked first (it exists, its model and runtime are found), so asking for
+  one that can't launch stops nothing. If the start itself fails, the servers the switch
+  released are restored.
 
 It can't see clients that talk to `llama-server` directly.
 

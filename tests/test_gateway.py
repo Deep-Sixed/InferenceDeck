@@ -3,8 +3,10 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -13,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from inferencedeck.auth import AuthState
+from inferencedeck.auth import SOCKET_TIMEOUT_SECONDS, AuthState
 from inferencedeck.gateway import anthropic_api, ollama_api, openai_api, router
 from inferencedeck.gateway.engines import AnthropicEngine, OllamaEngine, OpenAICompatibleEngine
 from inferencedeck.gateway.ir import GatewayError, StreamEvent, Usage
@@ -401,6 +403,26 @@ class GatewayServerTests(unittest.TestCase):
         self.assertEqual(self.post("/v1/chat/completions", body, {"Authorization": "Bearer s3cret"})[0], 200)
         status, _ = self.post("/v1/messages", {"max_tokens": 5, **body}, {"x-api-key": "s3cret"})
         self.assertEqual(status, 200)
+
+    def test_stalled_unauthenticated_request_does_not_hold_a_thread(self) -> None:
+        # A Content-Length with no body: the 401 path reads the body first, and
+        # without a socket timeout that read never returns.
+        self.assertEqual(server_module.GatewayRequestHandler.timeout, SOCKET_TIMEOUT_SECONDS)
+        gateway = make_server("127.0.0.1", 0, AuthState(token="s3cret"), _StubRouter(lambda: self.target))
+        gateway.RequestHandlerClass.timeout = 0.3
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        with socket.create_connection(gateway.server_address, timeout=5) as conn:
+            conn.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                         b"Content-Type: application/json\r\nContent-Length: 100000\r\n\r\n")
+            started = time.monotonic()
+            try:
+                while conn.recv(4096):
+                    pass  # whatever arrives, the server must then close the connection
+            except (ConnectionResetError, ConnectionAbortedError):
+                pass
+            self.assertLess(time.monotonic() - started, 4)
 
     def test_trusted_proxy_throttles_by_forwarded_client(self) -> None:
         self.start_gateway(AuthState(token="s3cret", trusted_proxies=frozenset({"127.0.0.1"})))

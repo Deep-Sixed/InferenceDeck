@@ -43,6 +43,7 @@ class FakeControlApi:
         self.servers = servers
         self.port = port
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.prepared: list[str] = []
         self.fail: str | None = None
         # Gateway requests running per server id; None reads the real in-flight files.
         self.busy: Callable[[], dict[str, int]] | None = lambda: {}
@@ -53,7 +54,7 @@ class FakeControlApi:
         test.addCleanup(tmp.cleanup)
         patcher = mock.patch.multiple(
             model_switch.sm, list_servers=self.list, release_gpu=self._release, resume_server=self._resume,
-            restore_server=self._restore, start_profile=self._start,
+            restore_server=self._restore, start_profile=self._start, prepare_launch_command=self._prepare,
             state_path=lambda: Path(tmp.name) / "servers.json")
         patcher.start()
         test.addCleanup(patcher.stop)
@@ -74,6 +75,13 @@ class FakeControlApi:
     def _record(self, action: str, body: dict[str, Any]) -> bool:
         self.calls.append((action, body))
         return self.fail != action
+
+    def _prepare(self, mode: str, *_: Any, **__: Any) -> dict[str, Any]:
+        # Kept out of `calls`: preparing changes nothing, so tests list it separately.
+        self.prepared.append(mode)
+        if self.fail == "prepare":
+            return {"success": False, "error": f"model file for {mode} not found"}
+        return {"success": True}
 
     def _release(self, server_id: str) -> dict[str, Any]:
         if not self._record("release", {"server_id": server_id}):
@@ -170,6 +178,44 @@ class SwitcherTests(unittest.TestCase):
         with self.assertRaises(GatewayError) as ctx:
             self.resolve("llama")
         self.assertIn("needs inferencedeck-web", str(ctx.exception))
+
+    def test_profile_that_cannot_launch_releases_nothing(self) -> None:
+        self.api.fail = "prepare"
+        with self.assertRaises(GatewayError) as ctx:
+            self.resolve("llama")
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertIn("model file for llama not found", str(ctx.exception))
+        self.assertEqual(self.api.prepared, ["llama"])
+        self.assertEqual(self.api.calls, [])  # checked before anything was released
+        self.assertTrue(self.api.servers[0]["running"])
+
+    def test_failed_start_restores_what_was_released(self) -> None:
+        self.api.fail = "start"
+        with self.assertRaises(GatewayError):
+            self.resolve("llama")
+        self.assertEqual(self.api.calls, [("release", {"server_id": "qwen-id"}), ("start", {"mode": "llama"}),
+                                          ("restore", {"server_id": "qwen-id"})])
+        self.assertEqual([(s["mode"], s["running"]) for s in self.api.servers], [("qwen", True)])
+
+    def test_giving_up_part_way_restores_the_servers_already_released(self) -> None:
+        # Both idle at first; mistral is released, then a request starts on qwen
+        # and outlasts the drain.
+        self.api.servers.insert(0, server("mistral", 8082))
+        looks = iter([{}, {}])
+        self.api.busy = lambda: next(looks, {"qwen-id": 1})
+        self.switcher = ModelSwitcher(self.api, drain_timeout=0.3)
+        with self.assertRaises(GatewayError) as ctx:
+            self.resolve("llama")
+        self.assertIn("still serving qwen", str(ctx.exception))
+        self.assertEqual(self.api.calls, [("release", {"server_id": "mistral-id"}),
+                                          ("restore", {"server_id": "mistral-id"})])
+        self.assertEqual(sorted((s["mode"], s["running"]) for s in self.api.servers),
+                         [("mistral", True), ("qwen", True)])
+
+    def test_paused_target_needs_no_launch_check(self) -> None:
+        self.api.servers.append(server("llama", 8081, suspended=True))
+        self.resolve("llama")
+        self.assertEqual(self.api.prepared, [])
 
     def test_switch_waits_for_in_flight_requests(self) -> None:
         in_flight = {"qwen-id": 1}

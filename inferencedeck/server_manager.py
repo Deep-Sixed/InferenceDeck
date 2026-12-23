@@ -980,10 +980,18 @@ def start_profile(
                 "server": clash,
             }
 
-        if existing and existing.get("running"):
-            stop_result = stop_server(mode=mode)
-            if not stop_result.get("success"):
-                return {"success": False, "error": "Could not stop existing tracked server.", "stop_result": stop_result}
+        if to_release:
+            # Checked again right before releasing: a request may have started
+            # on one of them since the check above.
+            now_busy = busy_servers()
+            serving = [release_id for release_id in to_release if now_busy.get(release_id)]
+            if serving:
+                return {
+                    "success": False,
+                    "error": f"Not releasing {', '.join(serving)}: requests just started on it. Try again shortly.",
+                    "reason": "vram_busy",
+                    "vram_plan": vram_plan,
+                }
         for release_id in to_release:
             released = release_gpu(server_id=release_id)
             if not released.get("success"):
@@ -994,6 +1002,10 @@ def start_profile(
                 }
         if to_release and vram_plan is not None:
             vram_plan["released"] = to_release
+        if existing and existing.get("running"):
+            stop_result = stop_server(mode=mode)
+            if not stop_result.get("success"):
+                return {"success": False, "error": "Could not stop existing tracked server.", "stop_result": stop_result}
 
         command = LaunchCommand(
             argv=prepared["command"]["argv"],

@@ -268,6 +268,16 @@ class StartProfileVramTests(unittest.TestCase):
         self.assertEqual(result["reason"], "vram_busy")
         self.assertEqual(server_manager._find_server(other)["status"], "running")
 
+    def test_request_arriving_just_before_the_release_stops_it(self) -> None:
+        other = self._track_other()
+        # Idle when planned and at the first check; busy at the check right before releasing.
+        self.busy = [{}, {}, {other: 1}]
+        result = self._start(release_conflicts=True)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["reason"], "vram_busy")
+        self.assertEqual(server_manager._find_server(other)["status"], "running")
+        self.assertIsNone(server_manager._find_server(mode="qwen"))
+
     def test_force_starts_with_a_warning(self) -> None:
         other = self._track_other()
         result = self._start(force=True)
