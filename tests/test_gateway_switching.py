@@ -280,6 +280,47 @@ class SwitcherTests(unittest.TestCase):
         self.assertEqual(self.api.calls, [("release", {"server_id": "qwen-id"}), ("start", {"mode": "llama"})])
         self.assertIsNone(next(looks, None))  # it looked again before releasing
 
+    def _change_while_waiting(self, change) -> None:
+        """Run ``change`` once, while the switch waits for qwen's running request."""
+        looks = []
+
+        def busy() -> dict[str, int]:
+            looks.append(1)
+            if len(looks) == 1:
+                return {"qwen-id": 1}
+            if len(looks) == 2:
+                change()
+            return {}
+
+        self.api.busy = busy
+
+    def test_server_released_by_someone_else_during_the_wait_is_not_an_error(self) -> None:
+        self.api.servers.append(server("mistral", 8082))
+        original = self.api._release
+
+        def release(server_id):
+            if not next(s for s in self.api.servers if s["id"] == server_id)["running"]:
+                return {"success": False, "error": "Server is already released."}  # as release_gpu does
+            return original(server_id)
+
+        self.api._release = release
+        self.api.install(self)
+        # What idle auto-release, or Release in the web UI, does meanwhile.
+        self._change_while_waiting(lambda: self.api.servers[1].update(running=False, status="parked"))
+        self.assertEqual(self.resolve("llama").model_id, "llama")
+        self.assertEqual(self.api.calls, [("release", {"server_id": "qwen-id"}), ("start", {"mode": "llama"})])
+
+    def test_server_started_during_the_wait_is_released_too(self) -> None:
+        self._change_while_waiting(lambda: self.api.servers.append(server("mistral", 8082)))
+        self.assertEqual(self.resolve("llama").model_id, "llama")
+        self.assertEqual([body["server_id"] for action, body in self.api.calls if action == "release"],
+                         ["qwen-id", "mistral-id"])
+
+    def test_target_started_during_the_wait_is_used(self) -> None:
+        self._change_while_waiting(lambda: self.api.servers.append(server("llama", 8082)))
+        self.assertEqual(self.resolve("llama").model_id, "llama")
+        self.assertNotIn("start", [action for action, _ in self.api.calls])
+
     def test_concurrent_requests_switch_once(self) -> None:
         results: list[str] = []
         threads = [threading.Thread(target=lambda: results.append(self.resolve("llama").model_id)) for _ in range(4)]
