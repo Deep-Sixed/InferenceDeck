@@ -30,6 +30,11 @@ IPV6_THROTTLE_PREFIX = 64
 # A client that authenticated within this long is exempt from the global cap, so
 # a flood of bad guesses from elsewhere can't lock out clients already known good.
 KNOWN_GOOD_SECONDS = 24 * 3600
+# Failed attempts allowed per client per window however many succeed in between.
+# A success clears the MAX_FAILURES bucket and exempts the client from the global
+# cap, but an address can be shared (NAT, an untrusted proxy, an IPv6 /64), so
+# without this someone could guess forever between another user's good requests.
+MAX_UNCLEARED_FAILURES = 20
 # How long the control API and gateway wait on a client's socket for one read or
 # write. Without it a client that stops mid-request (or sends a Content-Length and
 # no body) holds a server thread forever, authenticated or not.
@@ -203,6 +208,8 @@ class AuthState:
     _sessions: OrderedDict[str, float] = field(default_factory=OrderedDict, init=False, repr=False)
     # client -> recent failure times, for login/token throttling.
     _failures: OrderedDict[str, deque[float]] = field(default_factory=OrderedDict, init=False, repr=False)
+    # client -> recent failure times that a success does not clear (MAX_UNCLEARED_FAILURES).
+    _uncleared: OrderedDict[str, deque[float]] = field(default_factory=OrderedDict, init=False, repr=False)
     # client -> last successful authentication (see KNOWN_GOOD_SECONDS).
     _known_good: OrderedDict[str, float] = field(default_factory=OrderedDict, init=False, repr=False)
     # Every recent failure, whoever made it (MAX_GLOBAL_FAILURES).
@@ -269,9 +276,12 @@ class AuthState:
         """Seconds until ``client`` may try credentials again; 0 when not throttled."""
         with self._lock:
             waits = [0]
-            recent = self._recent_failures(client)
+            recent = self._recent(self._failures, client)
             if len(recent) >= MAX_FAILURES:
                 waits.append(self._wait_for(recent[-MAX_FAILURES]))
+            uncleared = self._recent(self._uncleared, client)
+            if len(uncleared) >= MAX_UNCLEARED_FAILURES:
+                waits.append(self._wait_for(uncleared[-MAX_UNCLEARED_FAILURES]))
             self._expire(self._all_failures)
             if len(self._all_failures) >= MAX_GLOBAL_FAILURES and not self._is_known_good(client):
                 waits.append(self._wait_for(self._all_failures[-MAX_GLOBAL_FAILURES]))
@@ -282,15 +292,16 @@ class AuthState:
             now = self.clock()
             self._expire(self._all_failures)
             self._all_failures.append(now)
-            recent = self._recent_failures(client)
-            recent.append(now)
-            self._failures[client] = recent
-            self._failures.move_to_end(client)
-            while len(self._failures) > MAX_TRACKED_CLIENTS:
-                self._failures.popitem(last=False)
+            for bucket in (self._failures, self._uncleared):
+                recent = self._recent(bucket, client)
+                recent.append(now)
+                bucket[client] = recent
+                bucket.move_to_end(client)
+                while len(bucket) > MAX_TRACKED_CLIENTS:
+                    bucket.popitem(last=False)
 
     def record_success(self, client: str) -> None:
-        # Clears only this client's bucket; the global count still bounds
+        # Clears only this client's MAX_FAILURES bucket; _uncleared still bounds
         # guesses interleaved with someone else's good requests from one address.
         with self._lock:
             self._failures.pop(client, None)
@@ -312,8 +323,8 @@ class AuthState:
             times.popleft()
         return times
 
-    def _recent_failures(self, client: str) -> deque[float]:
-        return self._expire(self._failures.get(client, deque()))
+    def _recent(self, bucket: OrderedDict[str, deque[float]], client: str) -> deque[float]:
+        return self._expire(bucket.get(client, deque()))
 
 
 # Tailscale addresses: traffic to them is already WireGuard-encrypted.
