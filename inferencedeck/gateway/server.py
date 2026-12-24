@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
+import time
 from collections.abc import Callable, Iterator
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +42,11 @@ from .switching import ModelSwitcher
 
 DEFAULT_PORT = 8717
 MAX_BODY_BYTES = 32 * 1024 * 1024  # room for inline images
+# How much of an unwanted body is read before an error reply, and for how long.
+# Enough for any ordinary request; an unauthenticated client must not be able to
+# hold a thread by declaring a large body and never sending it.
+DRAIN_MAX_BYTES = 256 * 1024
+DRAIN_TIMEOUT_SECONDS = 2.0
 
 
 class _Api:
@@ -168,20 +174,41 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
 
     def _discard_body(self) -> None:
         """Read and drop a body we won't use. Closing with unread bytes makes
-        Windows reset the connection, so the client never sees our reply."""
+        Windows reset the connection, so the client never sees our reply.
+
+        Bounded in size and time (DRAIN_MAX_BYTES, DRAIN_TIMEOUT_SECONDS): this
+        runs before refusals of unauthenticated requests, so a client that
+        declares a large body and sends nothing must not hold the thread.
+        """
         if getattr(self, "_body_read", False):
             return
-        try:
-            remaining = min(max(int(self.headers.get("Content-Length", "0")), 0), MAX_BODY_BYTES)
-        except ValueError:
-            remaining = 0
-        while remaining > 0:
-            chunk = self.rfile.read(min(remaining, 65536))
-            if not chunk:
-                break
-            remaining -= len(chunk)
         self._body_read = True
         self.close_connection = True
+        try:
+            remaining = min(max(int(self.headers.get("Content-Length", "0")), 0), DRAIN_MAX_BYTES)
+        except ValueError:
+            return
+        if remaining <= 0:
+            return
+        previous = self.connection.gettimeout()
+        deadline = time.monotonic() + DRAIN_TIMEOUT_SECONDS
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break  # a trickling client gets no more time than a silent one
+                self.connection.settimeout(left)
+                chunk = self.rfile.read1(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass  # slow or gone: reply anyway and close
+        finally:
+            try:
+                self.connection.settimeout(previous)
+            except OSError:
+                pass
 
     def _body(self) -> dict[str, Any]:
         try:
