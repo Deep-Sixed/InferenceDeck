@@ -23,6 +23,7 @@ ASSET_TYPES = {
     "/styles.css": "text/css; charset=utf-8",
     "/telemetry.js": "text/javascript; charset=utf-8",
     "/fleet.js": "text/javascript; charset=utf-8",
+    "/download.js": "text/javascript; charset=utf-8",
 }
 
 

@@ -18,6 +18,7 @@ from .live_config import rejected_files
 from .model_switch import switch_to
 from .paths import find_project_root
 from .profile_resolver import resolve_profiles
+from .tailscale import status as tailscale_status
 from .telemetry import render_prometheus, snapshot as telemetry_snapshot
 from . import fleet as fleet_view
 from . import otlp, telemetry_history
@@ -102,7 +103,7 @@ class ControlPlane:
     def profiles(self, capability: str | None = None) -> list[dict[str, Any]]:
         """Resolved profiles with their capabilities; ``capability`` filters (see capabilities.QUERIES)."""
         profiles = []
-        for resolved in resolve_profiles(self.project_root, self.model_dirs):
+        for resolved in resolve_profiles(self.project_root, self.model_dirs, include_auto=True):
             item = resolved.to_dict()
             # Cache-only: listing profiles must never block on reading GGUF headers.
             item["capabilities"] = profile_capabilities(resolved.model, resolved.params, probe=False)
@@ -127,6 +128,10 @@ class ControlPlane:
     def fleet(self) -> dict[str, Any]:
         """This machine and every configured peer, one summary row each."""
         return self._fleet().overview()
+
+    def tailscale(self) -> dict[str, Any]:
+        """Whether this machine is on a tailnet, which is how it reaches models on other machines."""
+        return tailscale_status()
 
     def fleet_placement(self, profile: str = "", model: str = "") -> dict[str, Any]:
         """Machines ranked for running a profile or model file; advice only, nothing is started."""

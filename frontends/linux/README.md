@@ -1,6 +1,8 @@
 # InferenceDeck Linux tray
 
-GTK/AyatanaAppIndicator frontend derived from the proven EVECOR Linux tray interaction model. This frontend is deliberately thin: it does not manage systemd, processes, models, or cloud configuration directly. All state and actions go through the InferenceDeck control API.
+The GTK/AyatanaAppIndicator version of the [system tray](../../README.md#system-tray). It has the
+same menu as the Windows and macOS tray and, like them, does everything through the InferenceDeck
+control API. The code is in `inferencedeck/tray_gtk.py`; the script here runs it from a checkout.
 
 ## Dependencies
 
@@ -18,6 +20,10 @@ The distro/system Python is normally required because PyGObject is provided by t
 - `INFERENCEDECK_TOKEN` or `INFERENCEDECK_TOKEN_FILE` — required when authentication is enabled; read the same way as the server
   reads them. After a rejected token the tray checks again less often (up to every 10 minutes), so a stale
   token can't lock this machine out of the web UI.
+
+- `INFERENCEDECK_TRAY_START_WEB=0` — don't start `inferencedeck-web` when it isn't running. Set this if
+  something else, such as a systemd unit, manages it.
+- `INFERENCEDECK_GATEWAY_URL` — where the **Gateway** menu looks for and starts the gateway, default `http://127.0.0.1:8717`.
 
 ## Runtime updates
 

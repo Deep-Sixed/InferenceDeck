@@ -140,7 +140,9 @@ def default_model_dirs(project_root: Path | None = None) -> list[tuple[str, Path
     The list is intentionally conservative. It never scans a whole home drive.
     """
 
-    pairs: list[tuple[str, Path]] = []
+    from .config import AppConfig  # config.py imports this module
+
+    pairs: list[tuple[str, Path]] = [("config", Path(path)) for path in AppConfig.load().model_dirs]
     for path in default_llama_model_dirs(project_root):
         pairs.append(("llama.cpp/custom", path))
     for path in default_lm_studio_dirs():

@@ -24,7 +24,6 @@ HAS_PYSTRAY = importlib.util.find_spec("pystray") is not None and importlib.util
 RUNNING = {"id": "qwen-1", "mode": "qwen", "running": True, "status": "running", "port": 8080, "ctx_size": 32768}
 
 WEB = Path(__file__).resolve().parents[1] / "inferencedeck" / "web"
-LINUX_TRAY = Path(__file__).resolve().parents[1] / "frontends" / "linux" / "inferencedeck_tray.py"
 
 VLLM_CPP_UPDATE = {
     "runtime_id": "vllm.cpp",
@@ -215,12 +214,6 @@ class StaticFrontendTests(unittest.TestCase):
         # Release links are limited to GitHub and open without an opener reference.
         self.assertIn("^https:\\/\\/github\\.com\\/", script)
         self.assertIn('rel="noopener noreferrer"', script)
-
-    def test_linux_tray_checks_updates_hourly_with_a_long_timeout(self) -> None:
-        source = LINUX_TRAY.read_text(encoding="utf-8")
-        self.assertIn("UPDATE_CHECK_SECONDS = 3600", source)
-        self.assertIn('"/api/updates"', source)
-        self.assertIn('url.startswith("https://github.com/")', source)
 
 
 if __name__ == "__main__":

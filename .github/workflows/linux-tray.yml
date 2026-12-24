@@ -6,11 +6,11 @@ on:
   pull_request:
 
 jobs:
-  syntax:
+  gtk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m py_compile frontends/linux/inferencedeck_tray.py
+      - run: sudo apt-get update && sudo apt-get install -y python3-gi gir1.2-ayatanaappindicator3-0.1 gir1.2-gtk-3.0 gir1.2-notify-0.7 xvfb
+      # The system Python, without InferenceDeck's own dependencies: how the tray runs on a desktop.
+      - run: /usr/bin/python3 -c "import runpy; runpy.run_path('frontends/linux/inferencedeck_tray.py')"
+      - run: xvfb-run -a /usr/bin/python3 -m unittest tests.test_tray_gtk tests.test_tray_menu -v
