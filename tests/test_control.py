@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
+from inferencedeck.auth import SOCKET_TIMEOUT_SECONDS
 from inferencedeck.control import ControlPlane
 from inferencedeck.control_api import ControlRequestHandler
 
@@ -128,6 +131,20 @@ class ControlApiTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self._switch({"mode": "llama", "drain_timeout": bad})[0], 400)
         self.control.switch.assert_not_called()
+
+    def test_stalled_connection_is_closed(self) -> None:
+        self.assertEqual(ControlRequestHandler.timeout, SOCKET_TIMEOUT_SECONDS)
+        self.server.RequestHandlerClass.timeout = 0.3  # this test's own handler subclass
+        with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as conn:
+            conn.sendall(b"POST /api/start HTTP/1.1\r\nHost: 127.0.0.1\r\n")  # headers never finish
+            started = time.monotonic()
+            try:
+                while conn.recv(4096):
+                    pass
+            except (ConnectionResetError, ConnectionAbortedError):
+                pass
+            self.assertLess(time.monotonic() - started, 4)
+        self.control.start.assert_not_called()
 
     def test_non_integer_log_lines_is_400(self) -> None:
         req = urllib.request.Request(self.base + "/api/logs?server_id=abc&lines=lots")
