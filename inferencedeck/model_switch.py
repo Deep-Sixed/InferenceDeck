@@ -11,10 +11,15 @@ nothing about a stream another gateway is serving. So a switch
   behind another switch to the same model just uses it;
 - waits (bounded) until no gateway has a request running on a server it is
   about to release, reading every gateway's counts (see inflight.py), and
-  checks again immediately before each release;
+  reads both the servers and those counts again before each release, since
+  the wait is long enough for someone else to release or start one;
 - gives up with ``reason: "switch_busy"`` when that wait runs out, instead of
   stopping a server under a running request. Stopping one anyway is an
-  explicit Release, never a side effect of a switch.
+  explicit Release, never a side effect of a switch;
+- checks the profile can be launched (it exists, its model and runtime are
+  found) before releasing anything, and if the start still fails, restores
+  the servers it released, so a switch that can't load its model doesn't
+  leave the machine with none.
 
 A gateway that picked a server just before it was released can still send it
 one request that fails; the window is the gap between the last in-flight check
@@ -56,6 +61,25 @@ def _live(server: dict[str, Any]) -> bool:
     return bool(server.get("running")) and not server.get("suspended")
 
 
+def _ready(servers: list[dict[str, Any]], mode: str) -> dict[str, Any] | None:
+    return next((s for s in servers if s.get("mode") == mode and _live(s)), None)
+
+
+def _paused(servers: list[dict[str, Any]], mode: str) -> dict[str, Any] | None:
+    return next((s for s in servers if s.get("mode") == mode and s.get("running") and s.get("suspended")), None)
+
+
+def _parked(servers: list[dict[str, Any]], mode: str) -> dict[str, Any] | None:
+    return next((s for s in servers if s.get("mode") == mode and s.get("status") == sm.PARKED), None)
+
+
+def _give_back(result: dict[str, Any], released: list[str], project_root: Any, model_dirs: Any) -> dict[str, Any]:
+    """A switch that failed after releasing servers: restore them, so it leaves what was running."""
+    restored = [sid for sid in released
+                if sm.restore_server(sid, project_root=project_root, model_dirs=model_dirs).get("success")]
+    return {**result, "released": released, "restored": restored, "switched": False}
+
+
 def switch_to(
     mode: str,
     project_root: str | Path | None = None,
@@ -72,50 +96,68 @@ def switch_to(
         return {"success": False, "error": "mode is required"}
     with switch_lock():
         current = sm.list_servers()
-        ready = next((s for s in current if s.get("mode") == mode and _live(s)), None)
+        ready = _ready(current, mode)
         if ready:
             return {"success": True, "server": ready, "released": [], "switched": False}
-        # Paused servers still hold their VRAM, so they are released too.
-        pending = [s for s in current if s.get("running") and s.get("mode") != mode]
+        if not _paused(current, mode):
+            # What restore/start would launch, prepared now: a profile that can't
+            # launch must not cost the servers that are running.
+            spec = (_parked(current, mode) or {}).get("restart") or {}
+            prepared = sm.prepare_launch_command(
+                str(spec.get("mode") or mode), project_root, model_dirs, dict(spec.get("overrides") or {}) or None)
+            if not prepared.get("success"):
+                return {"success": False, "error": f"Not switching to {mode}: {prepared.get('error')}", "released": []}
         released: list[str] = []
         deadline = clock() + drain_timeout
-        while pending:
+        while True:
+            # Read again on every pass: during the wait, idle release or a person
+            # may have released one of these, or started another. Paused servers
+            # still hold their VRAM, so they are released too.
+            current = sm.list_servers()
+            pending = [s for s in current
+                       if s.get("running") and s.get("mode") != mode and str(s["id"]) not in released]
+            if not pending:
+                break
             counts = busy()
             serving = {s.get("mode") or s["id"]: n for s in pending if (n := counts.get(str(s["id"]), 0))}
             if serving:
                 if clock() >= deadline:
                     names = ", ".join(f"{name} ({n} request{'s' if n != 1 else ''})" for name, n in serving.items())
-                    return {
+                    return _give_back({
                         "success": False,
                         "reason": "switch_busy",
                         "error": f"Not switching to {mode}: still serving {names} after {drain_timeout:g}s. Try again shortly.",
                         "busy": serving,
-                        "released": released,
-                    }
+                    }, released, project_root, model_dirs)
                 sleep(POLL_SECONDS)
                 continue
-            # Nothing was running on them a moment ago. Check each one again right
-            # before releasing it, since a request may have started since.
-            while pending:
-                server = pending[0]
-                if busy().get(str(server["id"])):
-                    break  # back to waiting for it
-                result = sm.release_gpu(server_id=server["id"])
-                if not result.get("success"):
-                    return {
-                        "success": False,
-                        "error": f"Could not release {server.get('mode')}: {result.get('error')}",
-                        "released": released,
-                    }
+            # Nothing was running on them a moment ago. Check again right before
+            # releasing one, since a request may have started since.
+            server = pending[0]
+            if busy().get(str(server["id"])):
+                continue  # back to waiting for it
+            result = sm.release_gpu(server_id=server["id"])
+            if result.get("success"):
                 released.append(str(server["id"]))
-                pending.pop(0)
+            elif any(s["id"] == server["id"] and s.get("running") for s in sm.list_servers()):
+                return _give_back({
+                    "success": False,
+                    "error": f"Could not release {server.get('mode')}: {result.get('error')}",
+                }, released, project_root, model_dirs)
+            # Otherwise someone else released it first, which is all we wanted.
 
-        paused = next((s for s in current if s.get("mode") == mode and s.get("running") and s.get("suspended")), None)
-        parked = next((s for s in current if s.get("mode") == mode and s.get("status") == sm.PARKED), None)
+        ready = _ready(current, mode)
+        if ready:  # someone started it while we waited
+            return {"success": True, "server": ready, "released": released, "switched": bool(released)}
+        paused, parked = _paused(current, mode), _parked(current, mode)
         if paused:
             result = sm.resume_server(server_id=paused["id"])
         elif parked:
             result = sm.restore_server(parked["id"], project_root=project_root, model_dirs=model_dirs)
         else:
             result = sm.start_profile(mode, project_root=project_root, model_dirs=model_dirs)
+        started = result.get("server") or {}
+        if not result.get("success") and not started.get("running"):
+            # Nothing came up in their place: bring back what was running.
+            return _give_back(result, released, project_root, model_dirs)
         return {**result, "released": released, "switched": True}

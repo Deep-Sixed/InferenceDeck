@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ..auth import AuthState, host_header_ok, request_client, validate_bind_security
+from ..auth import SOCKET_TIMEOUT_SECONDS, AuthState, host_header_ok, request_client, validate_bind_security
 from ..config import AppConfig
 from ..inflight import Tracker, tracker
 from . import anthropic_api, openai_api
@@ -88,6 +88,9 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
     # None: this process's shared tracker (see inflight.py).
     inflight: Tracker | None = None
     server_version = "InferenceDeckGateway/1"
+    # Per socket read or write on the client's connection, not the whole request:
+    # waiting on a slow upstream never touches it.
+    timeout = SOCKET_TIMEOUT_SECONDS
 
     def log_message(self, format: str, *args: Any) -> None:
         return

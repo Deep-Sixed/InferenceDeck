@@ -35,6 +35,10 @@ KNOWN_GOOD_SECONDS = 24 * 3600
 # cap, but an address can be shared (NAT, an untrusted proxy, an IPv6 /64), so
 # without this someone could guess forever between another user's good requests.
 MAX_UNCLEARED_FAILURES = 20
+# How long the control API and gateway wait on a client's socket for one read or
+# write. Without it a client that stops mid-request (or sends a Content-Length and
+# no body) holds a server thread forever, authenticated or not.
+SOCKET_TIMEOUT_SECONDS = 30
 
 _Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 _LOOPBACK_NETWORKS = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))

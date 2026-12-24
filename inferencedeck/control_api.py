@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .api_params import validate_overrides
-from .auth import SESSION_TTL_SECONDS, AuthState, host_header_ok, request_client
+from .auth import SESSION_TTL_SECONDS, SOCKET_TIMEOUT_SECONDS, AuthState, host_header_ok, request_client
 from .control import ControlPlane
 from .logstream import DEFAULT_HISTORY_BYTES, LogFollower
 from .model_switch import MAX_DRAIN_TIMEOUT_SECONDS
@@ -43,6 +43,8 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
     control_plane = ControlPlane()
     auth_state = AuthState()
     server_version = "InferenceDeckControl/1"
+    # Per socket read or write; a live log stream writes a keep-alive well within it.
+    timeout = SOCKET_TIMEOUT_SECONDS
     log_stream_slots = threading.BoundedSemaphore(MAX_LOG_STREAMS)
     log_poll_seconds = 0.5
     log_keepalive_seconds = 15.0
