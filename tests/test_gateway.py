@@ -442,6 +442,23 @@ class GatewayServerTests(unittest.TestCase):
             self.assertEqual(self.post("/v1/nope", body, {"Authorization": "Bearer s3cret"})[0], 404)
         self.assertEqual(len(drained), 2)
 
+    def test_refusal_never_waits_for_a_body_that_does_not_come(self) -> None:
+        # An unauthenticated client declares a huge body and sends nothing: the
+        # 401 must still come back promptly instead of the thread blocking on it.
+        import socket
+        import time as _time
+
+        self.start_gateway(AuthState(token="s3cret"))
+        host, port = self.base.rsplit("/", 1)[1].split(":")
+        with socket.create_connection((host, int(port)), timeout=10) as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                         b"Content-Type: application/json\r\nAuthorization: Bearer wrong\r\n"
+                         b"Content-Length: 33554432\r\n\r\n")
+            started = _time.monotonic()
+            reply = sock.recv(64)
+        self.assertTrue(reply.startswith(b"HTTP/1.0 401") or reply.startswith(b"HTTP/1.1 401"), reply)
+        self.assertLess(_time.monotonic() - started, server_module.DRAIN_TIMEOUT_SECONDS + 3)
+
     def test_valid_token_clears_earlier_failures(self) -> None:
         self.start_gateway(AuthState(token="s3cret"))
         body = {"messages": [{"role": "user", "content": "x"}]}
