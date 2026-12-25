@@ -30,8 +30,7 @@ from .proc import NO_WINDOW
 GPU_MEMORY_MIB = {"T4": 15360, "L4": 23034, "A100": 40960}
 
 _BOOTSTRAP = """\
-import base64, io, json, subprocess, sys, zipfile
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gguf", "huggingface_hub"], check=True)
+import base64, io, json, sys, zipfile
 zipfile.ZipFile(io.BytesIO(base64.b64decode({package!r}))).extractall("/content/inferencedeck-src")
 sys.path.insert(0, "/content/inferencedeck-src")
 from inferencedeck.colab_bench import main
@@ -66,7 +65,14 @@ def check_fit(size_bytes: int, gpu: str, ctx_size: int) -> str | None:
 def _run_job(argv: list[str], script: str) -> tuple[int, dict[str, Any] | None, bool]:
     """Run the job, showing its progress on stderr: exit code, result, whether Ctrl-C was pressed."""
     result, interrupted = None, False
-    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", errors="replace", **NO_WINDOW)
+    process = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=NO_WINDOW.get("creationflags", 0),  # CREATE_NO_WINDOW on Windows
+    )
     try:
         process.stdin.write(script)
         process.stdin.close()

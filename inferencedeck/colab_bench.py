@@ -10,7 +10,6 @@ import concurrent.futures
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -18,6 +17,8 @@ import traceback
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+
+from .proc import run as run_hidden
 
 RESULT_PREFIX = "INFERENCEDECK_RESULT "
 WORK = Path("/content/deck")
@@ -34,7 +35,7 @@ def log(message: str) -> None:
 
 
 def _run(*argv: Any) -> str:
-    done = subprocess.run([str(arg) for arg in argv], capture_output=True, text=True)
+    done = run_hidden([str(arg) for arg in argv], capture_output=True, text=True)
     if done.returncode:
         raise RuntimeError(f"{argv[0]} failed ({done.returncode}): {(done.stderr or done.stdout)[-1500:]}")
     return done.stdout
@@ -130,6 +131,7 @@ def main(spec: dict[str, Any]) -> int:
         (WORK / "models").mkdir(parents=True, exist_ok=True)
         os.environ.update(LCC_CONFIG_DIR=str(WORK / "config"), LCC_CACHE_DIR=str(WORK / "cache"),
                           LCC_modeL_DIRS=str(WORK / "models"), HF_HOME=str(WORK / "hf"))
+        _run(sys.executable, "-m", "pip", "install", "-q", "gguf", "huggingface_hub")
         threading.Thread(target=_report_download, args=(done,), daemon=True).start()
         _benchmark(spec, result)
     except Exception as exc:
