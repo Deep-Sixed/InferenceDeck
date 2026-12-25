@@ -326,8 +326,10 @@ def _nvidia_smi_gpus() -> list[dict[str, Any]]:
         # clocks.current.memory and clocks.max.memory may be "N/A" on some GPUs
         current_mem_clock = _int_or_none(parts[5]) if len(parts) > 5 else None
         max_mem_clock = _int_or_none(parts[6]) if len(parts) > 6 else None
-        # Use max memory clock as the data rate (in MHz = MT/s for DDR)
-        data_rate = max_mem_clock if max_mem_clock and max_mem_clock > 0 else current_mem_clock
+        # nvidia-smi reports the memory clock; every GDDR and HBM generation moves
+        # two transfers per reported clock (RTX 4090: 10501 MHz -> 21 GT/s).
+        mem_clock = max_mem_clock if max_mem_clock and max_mem_clock > 0 else current_mem_clock
+        data_rate = mem_clock * 2 if mem_clock else None
         # Look up bus width and compute bandwidth from GPU name
         gpu_name = parts[1] if len(parts) > 1 else ""
         bus_width = _nvidia_bus_width_from_name(gpu_name)
@@ -356,66 +358,61 @@ def _nvidia_smi_gpus() -> list[dict[str, Any]]:
     return gpus
 
 
+# Memory bus width in bits by product name, for nvidia-smi and lspci names alike.
+# A card that isn't listed gets no width, and so no bandwidth: the speed estimate
+# treats bandwidth as a hard cap, where a wrong guess is worse than none.
+_NVIDIA_BUS_WIDTHS = {
+    # GeForce RTX 50
+    "rtx 5090": 512, "rtx 5080": 256, "rtx 5070 ti": 256, "rtx 5070": 192,
+    "rtx 5060 ti": 128, "rtx 5060": 128, "rtx 5050": 128,
+    # GeForce RTX 40
+    "rtx 4090": 384, "rtx 4080 super": 256, "rtx 4080": 256, "rtx 4070 ti super": 256,
+    "rtx 4070 ti": 192, "rtx 4070 super": 192, "rtx 4070": 192, "rtx 4060 ti": 128, "rtx 4060": 128,
+    # GeForce RTX 30. The 10 GB and 12 GB RTX 3080 share a name; 320 is the 10 GB card.
+    "rtx 3090 ti": 384, "rtx 3090": 384, "rtx 3080 ti": 384, "rtx 3080": 320,
+    "rtx 3070 ti": 256, "rtx 3070": 256, "rtx 3060 ti": 256, "rtx 3060": 192, "rtx 3050": 128,
+    # GeForce RTX 20, GTX 16 and GTX 10
+    "titan rtx": 384, "rtx 2080 ti": 352, "rtx 2080 super": 256, "rtx 2080": 256,
+    "rtx 2070 super": 256, "rtx 2070": 256, "rtx 2060 super": 256, "rtx 2060": 192,
+    "gtx 1660 ti": 192, "gtx 1660 super": 192, "gtx 1660": 192, "gtx 1650": 128,
+    "gtx 1080 ti": 352, "gtx 1080": 256, "gtx 1070 ti": 256, "gtx 1070": 256,
+    "gtx 1060": 192, "gtx 1050 ti": 128, "gtx 1050": 128, "gt 1030": 64,
+    # Data center
+    "h200": 6144, "h100": 5120, "a100": 5120, "a800": 5120, "a40": 384, "a30": 3072,
+    "a10g": 384, "a10": 384, "l40s": 384, "l40": 384, "l4": 192,
+    "t4": 256, "v100": 4096, "p100": 4096, "p40": 384, "p4": 256,
+    # Workstation
+    "rtx pro 6000": 512, "rtx 6000 ada": 384, "rtx a6000": 384, "rtx a5000": 384,
+    "rtx a4000": 256, "rtx a2000": 192, "quadro rtx 8000": 384, "quadro rtx 6000": 384,
+    "quadro rtx 5000": 256, "quadro rtx 4000": 256, "quadro m3000m": 256,
+}
+# RTX 30 and newer laptop cards often have a narrower bus than the desktop card
+# of the same name. Laptop cards from before that match their desktop version.
+_NVIDIA_LAPTOP_BUS_WIDTHS = {
+    "rtx 5090": 256, "rtx 5080": 256, "rtx 5070 ti": 192, "rtx 5070": 128, "rtx 5060": 128, "rtx 5050": 128,
+    "rtx 4090": 256, "rtx 4080": 192, "rtx 4070": 128, "rtx 4060": 128, "rtx 4050": 96,
+    "rtx 3080 ti": 256, "rtx 3080": 256, "rtx 3070 ti": 256, "rtx 3070": 256, "rtx 3060": 192,
+    "rtx 3050 ti": 128, "rtx 3050": 128,
+}
+
+
 def _nvidia_bus_width_from_name(name: str) -> int | None:
-    """Guess NVIDIA bus width from GPU product name."""
-    if not name:
-        return None
-    lowered = name.lower()
-    # RTX 50-series
-    if any(m in lowered for m in ["rtx 5090"]):
-        return 384
-    if any(m in lowered for m in ["rtx 5080"]):
-        return 256
-    if any(m in lowered for m in ["rtx 5070 ti", "rtx 5070"]):
-        return 192
-    if any(m in lowered for m in ["rtx 5060"]):
-        return 128
-    # RTX 40-series
-    if any(m in lowered for m in ["rtx 4090"]):
-        return 384
-    if any(m in lowered for m in ["rtx 4080 super", "rtx 4080"]):
-        return 256
-    if any(m in lowered for m in ["rtx 4070 ti super", "rtx 4070 ti", "rtx 4070 super", "rtx 4070"]):
-        return 192
-    if any(m in lowered for m in ["rtx 4060 ti 16gb", "rtx 4060 ti 8gb", "rtx 4060 ti", "rtx 4060"]):
-        return 128
-    # RTX 30-series
-    if any(m in lowered for m in ["rtx 3090 ti", "rtx 3090"]):
-        return 384
-    if any(m in lowered for m in ["rtx 3080 ti", "rtx 3080 16gb", "rtx 3080"]):
-        return 384
-    if any(m in lowered for m in ["rtx 3070 ti", "rtx 3070"]):
-        return 192
-    if any(m in lowered for m in ["rtx 3060 12gb", "rtx 3060 ti", "rtx 3060"]):
-        return 192
-    # RTX 20-series
-    if any(m in lowered for m in ["rtx 2080 ti", "rtx 2080 super", "rtx 2080"]):
-        return 256
-    if any(m in lowered for m in ["rtx 2070 super", "rtx 2070"]):
-        return 192
-    if any(m in lowered for m in ["rtx 2060"]):
-        return 192
-    # GTX series
-    if any(m in lowered for m in ["gtx 1660 ti", "gtx 1660 super", "gtx 1660"]):
-        return 192
-    if any(m in lowered for m in ["gtx 1080 ti", "gtx 1080"]):
-        return 256
-    if any(m in lowered for m in ["gtx 1070 ti", "gtx 1070"]):
-        return 192
-    if any(m in lowered for m in ["gtx 1650", "gtx 1060 6gb", "gtx 1060 3gb", "gtx 1050 ti", "gtx 1050"]):
-        return 128
-    # Tesla / Quadro / A-series / L-series
-    if any(m in lowered for m in ["a100", "a100 pcie", "a100 sfp+", "a800"]):
-        return 5120 if "hbm" in lowered or "hbm2" in lowered else 384
-    if any(m in lowered for m in ["a10", "a40"]):
-        return 384 if "a40" in lowered else 256
-    if any(m in lowered for m in ["l40", "l40s"]):
-        return 384
-    if any(m in lowered for m in ["l4"]):
-        return 96
-    if any(m in lowered for m in ["quadro", "tesla"]):
-        return 256
-    return None
+    """Memory bus width of a known NVIDIA card, or None."""
+    lowered = (name or "").lower()
+
+    def longest_match(widths: dict[str, int]) -> str | None:
+        # Whole words only: "a100" must not match "a1000", nor "l4" match "l40".
+        found = [key for key in widths if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", lowered)]
+        return max(found, key=len, default=None)
+
+    if re.search(r"laptop|mobile|max-q", lowered):
+        key = longest_match(_NVIDIA_LAPTOP_BUS_WIDTHS)
+        if key:
+            return _NVIDIA_LAPTOP_BUS_WIDTHS[key]
+        if not re.search(r"rtx 20\d\d|gtx 1[06]\d\d", lowered):
+            return None
+    key = longest_match(_NVIDIA_BUS_WIDTHS)
+    return _NVIDIA_BUS_WIDTHS[key] if key else None
 
 
 def _guess_vram_specs(name: str, vendor: str | None, revision: str, device_id: str, pnp_id: str) -> dict[str, Any]:
@@ -548,16 +545,7 @@ def _linux_lspci_bus_width(pci_bus: str, name: str, vendor: str | None) -> int |
         return None
     lowered = name.lower()
     if vendor == "NVIDIA":
-        if any(m in lowered for m in ["rtx 4090", "rtx 4080 super", "rtx 4080", "rtx 3090 ti", "rtx 3090", "a100", "h100"]):
-            return 384
-        if any(m in lowered for m in ["rtx 4070", "rtx 3080 ti", "rtx 3080", "rtx 2080 ti", "rtx 2080", "titan rtx"]):
-            return 256
-        if any(m in lowered for m in ["rtx 4060", "rtx 3070", "rtx 3060", "rtx 2070", "gtx 1660", "gtx 1080", "gtx 1070"]):
-            return 192
-        if any(m in lowered for m in ["gt 1030", "gt 1050", "gtx 1650", "gtx 750"]):
-            return 128
-        if any(m in lowered for m in ["quadro", "tesla"]):
-            return 256
+        return _nvidia_bus_width_from_name(name)
     elif vendor == "AMD":
         if any(m in lowered for m in ["rx 7900 xtx", "rx 7900 xt", "rx 6900 xt"]):
             return 256
