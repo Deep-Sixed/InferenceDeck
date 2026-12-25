@@ -20,6 +20,24 @@ from inferencedeck.portability import scan_portability_issues
 from inferencedeck.profile_resolver import resolve_profiles
 
 
+MEASURED_3060_TI = [
+    ("Qwen3-4B-Instruct-2507-UD-Q4_K_XL", "Q4_K_XL", 2546340960, 109.1),
+    ("Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M", "Q4_K_M", 2707513696, 100.5),
+    ("Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-BF16", "BF16", 3775708640, 90.5),
+    ("Qwen3-4B-Thinking-2507-Q8_0", "Q8_0", 4280405632, 78.7),
+    ("Qwen3-8B-Q5_K_M", "Q5_K_M", 5851113280, 65.2),
+    ("Qwen2.5-Coder-7B-Instruct-Q6_K", "Q6_K", 6254198752, 63.8),
+]
+MEASURED_4070_TI = [
+    ("Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M", "Q4_K_M", 5627044224, 72.2),
+    ("gemma-4-12b-it-Q4_K_M", "Q4_K_M", 7121860000, 53.2),
+    ("Qwen3.5-9B-Q6_K", "Q6_K", 7458301152, 57.6),
+    ("Qwen2.5-Coder-14B-Instruct-Q4_K_M", "Q4_K_M", 8988110240, 47.8),
+    ("Qwen3-14B-Q4_K_M", "Q4_K_M", 9001753984, 47.2),
+    ("qwen3-14b-abliterated-Q4_K_M", "Q4_K_M", 9001753792, 47.2),
+]
+
+
 class VersionConsistencyTests(unittest.TestCase):
     def test_version_strings_match(self) -> None:
         import re
@@ -557,6 +575,35 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(base["confidence"], "medium")        # fields absent -> not inflated
         self.assertEqual(capped["confidence"], "high")        # ceiling actually bound it
         self.assertTrue(any("bandwidth-bound" in a for a in capped["assumptions"]))
+
+    def test_speed_estimate_matches_measured_runs(self) -> None:
+        # Deep-Sixed/toolcall-bench, published-results/2026-11-21-llama-v1.0.0:
+        # GGUF bytes and median generation speed, dense models fully in VRAM.
+        cards = {
+            "NVIDIA GeForce RTX 3060 Ti": (256, 448.1, MEASURED_3060_TI),
+            "NVIDIA GeForce RTX 4070 Ti": (192, 504.0, MEASURED_4070_TI),
+        }
+        for card, (bus, bandwidth, runs) in cards.items():
+            hardware = {"primary_gpu": {"name": card, "vram_bus_width_bits": bus, "vram_bandwidth_gbps": bandwidth}}
+            for name, quant, size_bytes, measured in runs:
+                with self.subTest(card=card, model=name):
+                    estimate = estimate_tokens_per_second(
+                        {"gpu_layers": 999, "ctx_size": 8192},
+                        {"name": name, "quant": quant, "size_bytes": size_bytes}, hardware)
+                    self.assertEqual(estimate["confidence"], "high")
+                    self.assertLessEqual(estimate["low_tps"], measured)
+                    self.assertGreaterEqual(estimate["high_tps"], measured)
+
+    def test_speed_estimate_is_not_high_confidence_outside_calibration(self) -> None:
+        def confidence(size_bytes: int, bus: int, bandwidth: float) -> str:
+            return estimate_tokens_per_second(
+                {"gpu_layers": 999, "ctx_size": 8192},
+                {"name": "Example", "quant": "Q4_K_M", "size_bytes": size_bytes},
+                {"primary_gpu": {"name": "NVIDIA Example", "vram_bus_width_bits": bus,
+                                 "vram_bandwidth_gbps": bandwidth}})["confidence"]
+        self.assertEqual(confidence(5_000_000_000, 256, 300.0), "high")
+        self.assertEqual(confidence(5_000_000_000, 5120, 300.0), "medium")   # HBM
+        self.assertEqual(confidence(1_000_000_000, 256, 300.0), "medium")    # tiny model
 
     def test_speed_estimate_returns_range(self) -> None:
         estimate = estimate_tokens_per_second(
