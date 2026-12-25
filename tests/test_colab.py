@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -114,6 +116,23 @@ class ColabBenchmarkTests(unittest.TestCase):
     def test_a_missing_runnerpool_is_explained(self) -> None:
         AppConfig(runnerpool_command=[str(self.dir / "absent")]).save()
         self.assertIn("Could not run", self.go()["error"])
+
+    @unittest.skipIf(os.name == "nt", "sends a POSIX terminal's Ctrl-C")
+    def test_ctrl_c_waits_for_the_release(self) -> None:
+        (self.dir / "fake.py").write_text(
+            "import sys, time\n"
+            "sys.stdin.read()\n"
+            "try:\n    print('ready', flush=True); time.sleep(30)\n"
+            "except KeyboardInterrupt:\n    time.sleep(0.3); print('released', file=sys.stderr); sys.exit(130)\n", encoding="utf-8")
+        command = "import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler)\n" \
+                  "from inferencedeck import colab; print(colab._run_job(sys.argv[1:], 'x'))"
+        process = subprocess.Popen([sys.executable, "-c", command, sys.executable, str(self.dir / "fake.py")], text=True,
+                                   cwd=Path(__file__).resolve().parent.parent, start_new_session=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(process.stderr.readline(), "ready\n")
+        os.killpg(process.pid, signal.SIGINT)
+        out, err = process.communicate(timeout=20)
+        self.assertEqual((out.strip(), err.strip()), ("(130, None, True)", "released"))
 
     def test_fit(self) -> None:
         self.assertIsNone(colab.check_fit(4 * GIB, "T4", 8192))

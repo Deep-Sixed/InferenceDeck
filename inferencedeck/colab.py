@@ -89,7 +89,7 @@ def _run_job(argv: list[str], script: str) -> tuple[int, dict[str, Any] | None, 
         except KeyboardInterrupt:
             if interrupted:
                 raise
-            # RunnerPool got it too and is releasing the GPU; leaving now would hide the outcome.
+            # The command got it too, so RunnerPool is releasing the GPU: stay to show how that goes.
             interrupted = True
 
 
@@ -141,7 +141,9 @@ def run_colab_benchmark(
     except OSError as exc:
         return {"success": False, "error": f"Could not run {command[0]}: {exc}"}
     if interrupted:
-        return {"success": False, "error": "Interrupted.", "exit_code": code}
+        # A wsl.exe or ssh in between can exit before RunnerPool has finished releasing.
+        return {"success": False, "exit_code": code,
+                "error": "Interrupted. RunnerPool releases the GPU within seconds; `runnerpoold job list` shows any job still running."}
     if not result or result.get("error"):
         reason = (result or {}).get("error") or "The job ended without a result; its messages are above."
         return {"success": False, "error": reason, "exit_code": code, "result": result}
