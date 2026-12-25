@@ -118,6 +118,13 @@
       "type": "boolean",
       "description": "Order gateway targets sharing a name by fleet placement."
     },
+    "runnerpool_command": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Command that runs RunnerPool's runnerpoold, for Colab benchmarks; empty = off."
+    },
     "telemetry_sample_seconds": {
       "type": "integer",
       "minimum": 0,

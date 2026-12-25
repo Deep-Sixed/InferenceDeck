@@ -106,6 +106,7 @@ Commands (all print JSON; with no command, `inventory` runs):
 | `config schema config\|profiles\|endpoint` | Print the JSON Schema for a configuration file. |
 | `hf-files REPO` | List the GGUF quants (split shards grouped) and vision projectors in a Hugging Face repo. |
 | `pull REPO --quant Q4_K_M` / `pull REPO --pattern GLOB` | Download one quant: every shard, plus the repo's mmproj (`--no-mmproj` to skip). `--dry-run` shows the files first. |
+| `colab-benchmark REPO --quant Q4_K_M [--gpu T4]` | Benchmark a model on a Colab GPU through RunnerPool ([below](#benchmarking-on-a-colab-gpu)). |
 | `updates [--channel stable\|prerelease] [--refresh]` | Compare each installed runtime's version with its latest upstream release (see below). |
 
 Discovery commands accept `--project-root`, `--model-dir` (repeatable), `--max-files`
@@ -146,7 +147,7 @@ asks GitHub again. Each update links to its GitHub release page.
 `llama_runtime`, `llama_fit_params_path`, `extra_llama_args`, `vllm_cpp_server_path`,
 `extra_vllm_cpp_args`, `mlc_llm_path`, `extra_mlc_llm_args`, `koboldcpp_path`,
 `extra_koboldcpp_args`, `default_host`, `default_port`, `server_history_limit`,
-`idle_release_seconds` and `concurrent_vram_check` (see `inferencedeck/config.py` for the
+`idle_release_seconds`, `concurrent_vram_check` and `runnerpool_command` (see `inferencedeck/config.py` for the
 full list and defaults). Stopped servers stay listed, with their logs, as history;
 `server_history_limit` (default 5) sets how many are kept before the oldest records and
 their log files are deleted.
@@ -245,6 +246,37 @@ Files go to the Hugging Face cache (already scanned for models) unless `--dest` 
 given; the control API always uses the cache. The download runs the `hf` CLI
 (`huggingface-cli` on older installs, from `pip install huggingface_hub`), which
 resumes interrupted downloads and uses `HF_TOKEN` for gated repos.
+
+## Benchmarking on a Colab GPU
+
+For a model this machine's GPU can't hold, `inferencedeck colab-benchmark` runs the usual
+benchmark on a Google Colab GPU. It needs
+[RunnerPool](https://github.com/Deep-Sixed/RunnerPool) set up for Colab, which requests the
+GPU, limits its time, releases it and counts the compute units. Tell InferenceDeck how to run
+RunnerPool in `config.json`:
+
+```json
+{ "runnerpool_command": ["sudo", "-n", "runnerpoold"] }
+```
+
+RunnerPool can be elsewhere, as long as the command passes standard input through and doesn't ask
+for a password: `["ssh", "root@HOST", "runnerpoold"]`, or from Windows
+`["wsl.exe", "-d", "DISTRO", "-u", "root", "--exec", "/usr/local/sbin/runnerpoold"]`.
+
+```bash
+inferencedeck colab-benchmark Qwen/Qwen3-32B-GGUF --quant Q4_K_M --gpu A100 --max-minutes 20 --pretty
+```
+
+- **It costs compute units**, so it only runs when you ask. The quant and its fit on the GPU are
+  checked first; `--force` skips the fit check.
+- This copy of InferenceDeck is what runs there, with llama.cpp from conda-forge. It times three
+  short prompts and one long one; the reported speed is the middle short run.
+- Results join the benchmark history as `MODEL (Colab GPU)`. They are left out of this machine's
+  telemetry and of fleet placement.
+- Only public repos: `HF_TOKEN` is never sent to Colab.
+- Colab may have no GPU of the type you ask for. The command then fails without costing anything.
+
+This measures a model; it does not serve one. A Colab machine can't be used as a remote endpoint.
 
 ## Multi-GPU, LoRA and other launch options
 
