@@ -702,7 +702,7 @@ def _capability_warnings(caps: dict[str, Any], requested_ctx: Any) -> list[str]:
 
 
 def _profile_by_mode(mode: str, project_root: str | Path | None, model_dirs: list[str | Path] | None) -> ResolvedProfile | None:
-    for profile in resolve_profiles(project_root=project_root, model_dirs=model_dirs):
+    for profile in resolve_profiles(project_root=project_root, model_dirs=model_dirs, include_auto=True):
         if profile.mode == mode:
             return profile
     return None
@@ -717,7 +717,7 @@ def prepare_launch_command(
 ) -> dict[str, Any]:
     root = Path(project_root).expanduser().resolve() if project_root else find_project_root()
     app_config = config or AppConfig.load()
-    resolved = _profile_by_mode(mode, root, model_dirs or app_config.model_dirs)
+    resolved = _profile_by_mode(mode, root, model_dirs)
     if not resolved:
         return {"success": False, "error": f"Unknown profile mode: {mode}"}
     if not resolved.launchable or not resolved.model:

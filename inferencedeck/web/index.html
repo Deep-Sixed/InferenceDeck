@@ -12,6 +12,7 @@
   <section class="card">
     <h2>Status</h2>
     <div id="status" class="muted">Loading…</div>
+    <div id="tailscale" class="meta"></div>
     <div id="server-actions"></div>
     <div id="config-rejected" class="list"></div>
     <div id="config-problems" class="list"></div>
@@ -56,6 +57,15 @@
   <section class="card">
     <h2>Profiles</h2>
     <div id="profiles" class="list"></div>
+  </section>
+  <section class="card" id="download">
+    <h2>Download a model</h2>
+    <form id="download-form" class="actions">
+      <label class="meta" for="download-repo">Hugging Face repo</label>
+      <input id="download-repo" placeholder="owner/name-GGUF" autocomplete="off">
+      <button type="submit">Show files</button>
+    </form>
+    <div id="download-files" class="list"></div>
   </section>
   <section class="card">
     <h2>Remote & cloud models</h2>
@@ -105,5 +115,6 @@
 <script src="/app.js"></script>
 <script src="/telemetry.js"></script>
 <script src="/fleet.js"></script>
+<script src="/download.js"></script>
 </body>
 </html>

@@ -2,18 +2,17 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import re
 import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
-from pathlib import Path
 from unittest import mock
 
 from inferencedeck import server_manager, tray
 from inferencedeck.auth import AuthState
 from inferencedeck.control import ControlPlane
 from inferencedeck.control_api import ControlRequestHandler
+from inferencedeck.model_switch import DRAIN_TIMEOUT_SECONDS
 
 HAS_PYSTRAY = importlib.util.find_spec("pystray") is not None and importlib.util.find_spec("PIL") is not None
 
@@ -168,12 +167,9 @@ class TimeoutTests(unittest.TestCase):
             self.assertGreater(tray.TIMEOUTS[action], self.SLOWEST_READY, action)
         self.assertGreater(tray.TIMEOUTS["restart"], tray.TIMEOUTS["stop"] + self.SLOWEST_READY)
 
-    def test_linux_tray_outwaits_the_slowest_runtime(self) -> None:
-        # The Linux tray needs GTK to import, so read its constant from the source.
-        source = (Path(__file__).resolve().parents[1] / "frontends" / "linux" / "inferencedeck_tray.py").read_text(encoding="utf-8")
-        start = int(re.search(r"^START_TIMEOUT_SECONDS = (\d+)$", source, re.M).group(1))
-        self.assertGreater(start, self.SLOWEST_READY)
-        self.assertIn("RESTART_TIMEOUT_SECONDS = STOP_TIMEOUT_SECONDS + START_TIMEOUT_SECONDS", source)
+    def test_a_switch_also_outwaits_draining_and_releasing(self) -> None:
+        self.assertGreater(tray.SWITCH_TIMEOUT_SECONDS,
+                           DRAIN_TIMEOUT_SECONDS + tray.TIMEOUTS["release"] + self.SLOWEST_READY)
 
 
 class StartWebTests(unittest.TestCase):
@@ -258,7 +254,7 @@ class PystrayMenuTests(unittest.TestCase):
                     {"mode": "bad", "name": "Bad", "launchable": False}]
         remotes = [{"name": "oai", "display_name": "OpenAI", "enabled": False, "selectable": False, "api_key_env": "OPENAI_API_KEY"}]
         icon, items, api, opened = self._menu([], profiles, remotes)
-        start = {str(i.text): i for i in items["Start profile"].submenu.items}
+        start = {str(i.text): i for i in items["Start alongside"].submenu.items}
         self.assertFalse(start["Bad — unresolved"].enabled)
         start["Qwen — qwen.gguf"](icon)
         api.start.assert_called_once_with("qwen")

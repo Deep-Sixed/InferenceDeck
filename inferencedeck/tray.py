@@ -1,8 +1,9 @@
-"""InferenceDeck system tray for Windows and macOS.
+"""InferenceDeck system tray: the state, actions and API client behind every tray.
 
-Replaces the .NET tray: ``pip install inferencedeck[tray]`` then run
-``inferencedeck-tray`` (a GUI program on Windows, so no console window and no
-.NET runtime). Linux keeps its GTK/AppIndicator tray in ``frontends/linux``.
+``inferencedeck-tray`` draws it with pystray on Windows and macOS (a GUI program
+on Windows, so no console window) and with GTK/AppIndicator on Linux
+(tray_gtk.py). The menu itself is defined once, in tray_menu.py, so a feature
+added there appears in every tray.
 
 Like every InferenceDeck frontend, the tray holds no inference logic: it talks
 to the ``inferencedeck-web`` process, and starts it (hidden) if it isn't
@@ -11,8 +12,10 @@ running yet.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -22,14 +25,20 @@ import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from .auth import LOOPBACK_HOSTS, token_from_environment
+from .config import AppConfig, _config_path
 from .paths import cache_dir, is_windows
 from .proc import NO_WINDOW, run as run_hidden
+from .tailscale import is_tailnet_url, status as tailscale_status
 
 BASE_URL = os.environ.get("INFERENCEDECK_URL", "http://127.0.0.1:8716").rstrip("/")
+GATEWAY_URL = os.environ.get("INFERENCEDECK_GATEWAY_URL", "http://127.0.0.1:8717").rstrip("/")
 POLL_SECONDS = 5
+# Profiles, hardware, runtimes and the fleet are detected with subprocesses and
+# directory scans, so they load once a minute and after actions, not every poll.
+DETAIL_SECONDS = 60
 # After a 401 the tray polls less and less often (60 s doubling to 10 min), so a
 # stale token makes at most 3 failed attempts in the server's 5-minute window and
 # never trips the lockout that would also block the browser on this machine.
@@ -51,6 +60,12 @@ TIMEOUTS = {
     "stop": STOP_TIMEOUT_SECONDS,
     "release": STOP_TIMEOUT_SECONDS,
 }
+# A switch first waits (up to 120 s server-side) for running gateway requests.
+SWITCH_TIMEOUT_SECONDS = 120 + STOP_TIMEOUT_SECONDS + TIMEOUTS["restart"]
+# A benchmark may start the model first, then generates for up to a few minutes.
+BENCHMARK_TIMEOUT_SECONDS = START_TIMEOUT_SECONDS + 600
+FIT_TIMEOUT_SECONDS = 300
+DETAIL_TIMEOUT_SECONDS = 30
 # Update checks detect every runtime and may ask GitHub about each one (the
 # server caches answers for an hour), so they run at startup and hourly, off
 # the 5 s status poll, with room for several slow GitHub calls.
@@ -61,9 +76,10 @@ UPDATE_TIMEOUT_SECONDS = 120
 class ApiError(Exception):
     """A failed API call, carrying the API's own error message."""
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(self, message: str, status: int | None = None, payload: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.payload = payload or {}
 
 
 def configured_token() -> str:
@@ -98,8 +114,8 @@ class ApiClient:
                 payload = json.loads(exc.read().decode("utf-8"))
                 message = payload.get("error") or payload.get("message")
             except (ValueError, OSError, AttributeError):
-                message = None
-            raise ApiError(message or f"HTTP {exc.code}", status=exc.code) from None
+                payload, message = {}, None
+            raise ApiError(message or f"HTTP {exc.code}", status=exc.code, payload=payload) from None
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise ApiError(f"InferenceDeck is not reachable at {self.base_url} ({exc})") from None
 
@@ -118,11 +134,40 @@ class ApiClient:
     def remotes(self) -> list[dict[str, Any]]:
         return self.request("/api/remotes").get("endpoints", [])
 
-    def start(self, mode: str) -> dict[str, Any]:
-        return self.request("/api/start", {"mode": mode}, timeout=TIMEOUTS["start"])
+    def detail(self, path: str) -> dict[str, Any]:
+        return self.request(path, timeout=DETAIL_TIMEOUT_SECONDS)
 
-    def action(self, action: str, server_id: str, ctx_size: int | None = None) -> dict[str, Any]:
-        body: dict[str, Any] = {"server_id": server_id}
+    def telemetry(self) -> dict[str, Any]:
+        return self.request("/api/telemetry")
+
+    def start(self, mode: str, **options: Any) -> dict[str, Any]:
+        """``options``: overrides, release_conflicts, force (see POST /api/start)."""
+        return self.request("/api/start", {"mode": mode, **options}, timeout=TIMEOUTS["start"])
+
+    def switch(self, mode: str) -> dict[str, Any]:
+        return self.request("/api/switch", {"mode": mode}, timeout=SWITCH_TIMEOUT_SECONDS)
+
+    def plan(self, mode: str, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = {"mode": mode, **({"overrides": overrides} if overrides else {})}
+        return self.request("/api/plan", body, timeout=DETAIL_TIMEOUT_SECONDS)
+
+    def idle(self, server_id: str, seconds: int | None) -> dict[str, Any]:
+        return self.request("/api/idle", {"server_id": server_id, "seconds": seconds})
+
+    def fit(self, mode: str) -> dict[str, Any]:
+        return self.request("/api/fit", {"mode": mode}, timeout=FIT_TIMEOUT_SECONDS)
+
+    def benchmark(self, mode: str) -> dict[str, Any]:
+        return self.request("/api/benchmark", {"mode": mode}, timeout=BENCHMARK_TIMEOUT_SECONDS)
+
+    def set_runtime(self, runtime: str) -> dict[str, Any]:
+        return self.request("/api/runtime", {"runtime": runtime}, timeout=DETAIL_TIMEOUT_SECONDS)
+
+    def placement(self, profile: str) -> dict[str, Any]:
+        return self.detail(f"/api/fleet/placement?profile={quote(profile, safe='')}")
+
+    def action(self, action: str, server_id: str, ctx_size: int | None = None, **options: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {"server_id": server_id, **options}
         if ctx_size is not None:
             body["ctx_size"] = ctx_size
         return self.request(f"/api/{action}", body, timeout=TIMEOUTS.get(action, 5))
@@ -148,6 +193,14 @@ class TrayState:
     remote_active: dict[str, Any] | None = None
     error: str | None = None
     unauthorized: bool = False
+    idle_default: int = 0
+    config_rejected: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def others(self) -> list[dict[str, Any]]:
+        """Running or released servers besides the active one."""
+        active = self.active
+        return [s for s in self.servers if s is not active and (s.get("running") or is_parked(s))]
 
     @property
     def active(self) -> dict[str, Any] | None:
@@ -228,14 +281,46 @@ def release_url(update: dict[str, Any]) -> str | None:
     return url if url.startswith("https://github.com/") else None
 
 
-def fetch_state(api: ApiClient) -> TrayState:
+def server_name(server: dict[str, Any]) -> str:
+    return os.path.basename(str(server.get("model_path") or server.get("mode") or "server"))
+
+
+def is_local_url(url: str) -> bool:
+    return (urlparse(url).hostname or "").lower() in LOOPBACK_HOSTS
+
+
+def chat_url(server: dict[str, Any] | None, base_url: str) -> str | None:
+    """The running server's own chat page (llama.cpp and KoboldCpp serve one), if this machine can open it."""
+    if not server or not server.get("running") or server.get("suspended") or not server.get("port"):
+        return None
+    if (server.get("runtime") or "llama.cpp") not in ("llama.cpp", "koboldcpp"):
+        return None
+    host = str(server.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):  # every interface: reach it the way the API is reached
+        host = urlparse(base_url).hostname or "127.0.0.1"
+    elif host.lower() in LOOPBACK_HOSTS and not is_local_url(base_url):
+        return None
+    return f"http://{f'[{host}]' if ':' in host else host}:{server['port']}/"
+
+
+def last_server(state: TrayState) -> dict[str, Any] | None:
+    """The newest server record that loaded successfully and whose profile can still start."""
+    modes = {p.get("mode") for p in state.profiles if p.get("launchable")}
+    past = [s for s in state.servers if s.get("mode") in modes and s.get("ready_at")]
+    return max(past, key=lambda s: str(s.get("started_at") or ""), default=None)
+
+
+def fetch_state(api: ApiClient, profiles: list[dict[str, Any]] | None = None) -> TrayState:
+    """Current state; pass ``profiles`` to reuse a recent list instead of having the server rescan."""
     try:
         status = api.status()
         return TrayState(
             servers=list(status.get("servers") or []),
-            profiles=api.profiles(),
+            profiles=api.profiles() if profiles is None else profiles,
             remotes=api.remotes(),
             remote_active=status.get("remote_active"),
+            idle_default=int(status.get("idle_release_default_seconds") or 0),
+            config_rejected=list(status.get("config_rejected") or []),
         )
     except ApiError as exc:
         return TrayState(error=str(exc), unauthorized=exc.status == 401)
@@ -247,6 +332,27 @@ def next_poll_delay(state: TrayState, auth_delay: float) -> tuple[float, float]:
         return POLL_SECONDS, 0
     delay = min(auth_delay * 2, AUTH_RETRY_MAX_SECONDS) if auth_delay else AUTH_RETRY_SECONDS
     return delay, delay
+
+
+@dataclass
+class Offer:
+    """A launch that needs a decision: shown at the top of the menu until answered."""
+
+    title: str
+    message: str
+    choices: list[tuple[str, Callable[[], None]]]
+
+
+# Loaded into TrayController.details, by name.
+DETAIL_PATHS = {
+    "tailscale": "/api/tailscale",
+    "runtime": "/api/runtime",
+    "fleet": "/api/fleet",
+    "hardware": "/api/hardware",
+    "config": "/api/config/check",
+    "benchmarks": "/api/benchmarks",
+    "sampling": "/api/sampling",
+}
 
 
 class TrayController:
@@ -268,10 +374,48 @@ class TrayController:
         self.updates: dict[str, Any] | None = None
         self.updates_error: str | None = None
         self._last_update_check = 0.0
+        self.base_url = str(getattr(api, "base_url", BASE_URL))
+        self.gpus: list[dict[str, Any]] = []
+        self.details: dict[str, dict[str, Any]] = {}
+        self.offer: Offer | None = None
+        self.gateway_running = False
+        self.gateway_process: subprocess.Popen | None = None
+        self._details_at: float | None = None
 
-    def refresh(self) -> None:
-        self.state = fetch_state(self.api)
+    @property
+    def local(self) -> bool:
+        """The API runs on this machine, so its files and gateway are ours to open and start."""
+        return is_local_url(self.base_url)
+
+    def refresh(self, details: bool = False) -> None:
+        now = time.monotonic()
+        due = details or self._details_at is None or now >= self._details_at + DETAIL_SECONDS or not self.state.profiles
+        self.state = fetch_state(self.api, None if due else self.state.profiles)
+        if self.state.error:
+            self.gpus = []
+            if not self.state.unauthorized and is_tailnet_url(self.base_url):
+                self.details["tailscale"] = tailscale_status()  # the API can't tell us
+            self.on_change()
+            return
+        try:
+            self.gpus = list(self.api.telemetry().get("gpus") or [])
+        except ApiError:
+            self.gpus = []
+        self.gateway_running = self.local and ApiClient(GATEWAY_URL, token="").healthy()
         self.on_change()
+        if due:
+            self._details_at = now
+            for name, path in DETAIL_PATHS.items():
+                try:
+                    self.details[name] = self.api.detail(path)
+                except ApiError:  # one missing panel must not hide the others
+                    self.details.pop(name, None)
+            self.on_change()
+
+    def tailscale_problem(self) -> str | None:
+        """Why remote machines are out of reach, or None when Tailscale is up (or its state isn't known)."""
+        found = self.details.get("tailscale") or {}
+        return str(found.get("message")) if found.get("connected") is False else None
 
     def _run(self, call: Callable[..., dict[str, Any]], *args: Any) -> None:
         # Lifecycle calls block for seconds (start waits for the model to load),
@@ -287,26 +431,204 @@ class TrayController:
 
         self.background(work)
 
-    def start(self, mode: str) -> None:
+    # Launches: anything that loads a model, and so may not fit on this GPU.
+
+    def _launch(self, what: str, call: Callable[..., dict[str, Any]], *, check: str | None = None,
+                overrides: dict[str, Any] | None = None, can_force: bool = True) -> None:
+        """Run ``call(**options)``; when GPU memory is the problem, offer the ways round it.
+
+        ``check`` names a profile to test first: a model too big for this GPU is
+        otherwise started with only a warning, then fails or crawls.
+        """
+        self.offer = None
+
+        def retry(**options: Any) -> Callable[[], None]:
+            return lambda: self._launch(what, lambda: call(**options))
+
+        def work() -> None:
+            try:
+                if check:
+                    try:
+                        plan = self.api.plan(check, overrides).get("vram_plan") or {}
+                    except ApiError:
+                        plan = {}  # the launch itself reports what is wrong
+                    if plan.get("status") == "too_big":
+                        self._ask(f"{what} is too big for this GPU", plan.get("message"),
+                                  [*self._elsewhere(what), ("Start here anyway", retry())])
+                        self.refresh()
+                        return
+                result = call()
+                if not result.get("success", True):
+                    self.notify(result.get("error") or result.get("message") or "Request failed")
+                elif isinstance(result.get("server"), dict) and result["server"].get("running"):
+                    self.notify(f"{what} is ready on port {result['server'].get('port')}.")
+            except ApiError as exc:
+                reason, plan = exc.payload.get("reason"), exc.payload.get("vram_plan") or {}
+                if can_force and reason in ("vram_conflict", "vram_busy"):
+                    choices = []
+                    if reason == "vram_conflict":
+                        names = [str(s.get("mode") or s.get("id")) for s in plan.get("running") or []
+                                 if s.get("id") in (plan.get("release") or [])]
+                        choices.append((f"Release {', '.join(names) or 'the other models'} and start",
+                                        retry(release_conflicts=True)))
+                    self._ask(f"{what} needs more GPU memory", str(exc),
+                              [*choices, *self._elsewhere(what), ("Start anyway", retry(force=True))])
+                else:
+                    self.notify(str(exc))
+            self.refresh()
+
+        self.background(work)
+
+    def _ask(self, title: str, message: Any, choices: list[tuple[str, Callable[[], None]]]) -> None:
+        self.offer = Offer(title, str(message or ""), choices)
+        self.notify(f"{title}. Open the tray menu to choose what to do. {self.offer.message}".strip())
+
+    def _elsewhere(self, what: str) -> list[tuple[str, Callable[[], None]]]:
+        """Your other machines that can serve a model instead; ones serving the same model come first."""
+        def key(value: Any) -> str:
+            return "".join(ch for ch in str(value or "").lower() if ch.isalnum())
+
+        def same(remote: dict[str, Any]) -> bool:
+            model = key(remote.get("model"))
+            return bool(model) and (model in key(what) or key(what) in model)
+
+        def use(remote: dict[str, Any]) -> Callable[[], None]:
+            return lambda: self.use_remote(remote)
+
+        found = [r for r in self.state.remotes
+                 if r.get("lane") == "remote_host" and r.get("selectable") and not r.get("enabled")]
+        return [(f"Use {remote_label(r)} instead", use(r)) for r in sorted(found, key=lambda r: not same(r))]
+
+    def dismiss_offer(self) -> None:
+        self.offer = None
+        self.on_change()
+
+    def start(self, mode: str, overrides: dict[str, Any] | None = None) -> None:
+        """Start a profile next to whatever is running."""
         self.notify(f"Starting {mode}…")
-        self._run(self.api.start, mode)
+        extra = {"overrides": overrides} if overrides else {}
+        self._launch(mode, lambda **options: self.api.start(mode, **extra, **options), check=mode, overrides=overrides)
 
-    def act(self, action: str, ctx_size: int | None = None) -> None:
-        server = self.state.active
-        if server:
-            self._run(self.api.action, action, str(server.get("id")), ctx_size)
+    def switch(self, mode: str) -> None:
+        """Make a profile the one loaded model, like picking a model in a single-server tray."""
+        if any(s.get("mode") == mode and s.get("running") and not s.get("suspended") for s in self.state.servers) \
+                and not [s for s in self.state.servers if s.get("running") and s.get("mode") != mode]:
+            return  # already the only one loaded
+        self.notify(f"Switching to {mode}…")
+        self._launch(mode, lambda: self.api.switch(mode), check=mode, can_force=False)
 
-    def set_context(self, size: int) -> None:
-        if self.state.parked:
-            self.act("restore", size)
-        elif self.state.live and self.state.ctx_size != size:
-            self.act("restart", size)
+    def start_last(self) -> None:
+        last = last_server(self.state)
+        if last:
+            ctx = (last.get("overrides") or {}).get("ctx_size")
+            self.start(str(last["mode"]), {"ctx_size": ctx} if ctx else None)
+
+    def act(self, action: str, ctx_size: int | None = None, server: dict[str, Any] | None = None) -> None:
+        server = server or self.state.active
+        if not server:
+            return
+        server_id = str(server.get("id"))
+        if action in ("restore", "restart"):
+            self._launch(str(server.get("mode") or server_id),
+                         lambda **options: self.api.action(action, server_id, ctx_size, **options))
+        else:
+            self._run(self.api.action, action, server_id, ctx_size)
+
+    def set_context(self, size: int, server: dict[str, Any] | None = None) -> None:
+        server = server or self.state.active
+        if not server:
+            return
+        if is_parked(server):
+            self.act("restore", size, server)
+        elif server.get("running") and not server.get("suspended") and int(server.get("ctx_size") or 0) != size:
+            self.act("restart", size, server)
+
+    def set_idle(self, server: dict[str, Any], seconds: int | None) -> None:
+        self._run(self.api.idle, str(server.get("id")), seconds)
+
+    def _report(self, call: Callable[[], str]) -> None:
+        """Run a slow request and notify its one-line result."""
+        def work() -> None:
+            try:
+                self.notify(call())
+            except ApiError as exc:
+                self.notify(str(exc))
+            self.refresh(details=True)
+
+        self.background(work)
+
+    def fit(self, mode: str) -> None:
+        self.notify(f"Checking how {mode} fits this GPU…")
+
+        def call() -> str:
+            result = self.api.fit(mode)
+            if not result.get("success", True):
+                return str(result.get("error") or f"Fit check failed for {mode}")
+            headroom = (result.get("suggestions") or {}).get("headroom_mib")
+            return f"Fit check for {mode} finished" + (f": {headroom} MiB of GPU memory to spare." if headroom is not None else ".")
+
+        self._report(call)
+
+    def benchmark(self, mode: str) -> None:
+        self.notify(f"Benchmarking {mode}…")
+
+        def call() -> str:
+            result = self.api.benchmark(mode)
+            if not result.get("success", True):
+                return str(result.get("error") or f"Benchmark failed for {mode}")
+            return f"{mode}: {(result.get('benchmark') or {}).get('tokens_per_second', '—')} tokens/s"
+
+        self._report(call)
+
+    def best_machine(self, mode: str) -> None:
+        def call() -> str:
+            result = self.api.placement(mode)
+            ranked = result.get("candidates") or []
+            if not ranked:
+                return f"No machine is reachable to run {mode}."
+            top = ranked[0]
+            return f"{mode}: {'best on' if result.get('recommended') else 'most room on'} {top['host']} ({'; '.join(top.get('reasons') or [])})"
+
+        self._report(call)
+
+    def set_runtime(self, runtime: str) -> None:
+        def call() -> str:
+            self.api.set_runtime(runtime)
+            return "llama.cpp runtime changed. Reload & restart a running model to use it."
+
+        self._report(call)
+
+    def start_gateway(self) -> None:
+        def work() -> None:
+            parsed = urlparse(GATEWAY_URL)
+            self.gateway_process = spawn_service(
+                "inferencedeck-gateway", "inferencedeck.gateway.server",
+                ["--host", parsed.hostname or "127.0.0.1", "--port", str(parsed.port or 8717)], "gateway.log")
+            up = wait_healthy(GATEWAY_URL)
+            self.notify(f"Gateway ready: {GATEWAY_URL}/v1" if up else "The gateway did not start; see gateway.log.")
+            self.refresh()
+
+        self.background(work)
+
+    def stop_gateway(self) -> None:
+        # Only one this tray started: any other belongs to whoever runs it.
+        if self.gateway_process:
+            self.gateway_process.terminate()
+            self.gateway_process = None
+            self.background(self.refresh)
+
+    def use_remote(self, remote: dict[str, Any]) -> None:
+        self.offer = None
+        problem = self.tailscale_problem()
+        if problem and remote.get("transport") == "tailscale":
+            self.notify(f"{problem} on the InferenceDeck machine, so {remote_label(remote)} can't be reached until it is.")
+        self._run(self.api.remote, "enable", str(remote.get("name") or ""))
 
     def toggle_remote(self, remote: dict[str, Any]) -> None:
         if remote.get("enabled"):
             self._run(self.api.remote, "disable")
         else:
-            self._run(self.api.remote, "enable", str(remote.get("name") or ""))
+            self.use_remote(remote)
 
     def disable_remotes(self) -> None:
         self._run(self.api.remote, "disable")
@@ -359,6 +681,41 @@ def copy_to_clipboard(text: str) -> bool:
     return result.returncode == 0
 
 
+def spawn_service(script: str, module: str, args: list[str], log_name: str) -> subprocess.Popen:
+    """Run one of InferenceDeck's own services in the background, logging to the cache folder."""
+    command = [sys.executable, "-m", module]
+    if is_windows():
+        # pythonw has no console, so nothing flashes even for a moment.
+        pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if os.path.isfile(pythonw):
+            command[0] = pythonw
+    elif importlib.util.find_spec("gguf") is None and shutil.which(script):
+        # The Linux tray runs on the system Python (for GTK), which usually lacks
+        # InferenceDeck's dependencies; the installed command has them.
+        command = [str(shutil.which(script))]
+    log_path = cache_dir() / "logs" / log_name
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as log:
+        return subprocess.Popen(
+            [*command, *args],
+            stdout=log,
+            stderr=log,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            creationflags=NO_WINDOW.get("creationflags", 0),  # CREATE_NO_WINDOW on Windows
+        )
+
+
+def wait_healthy(url: str, seconds: float = 20) -> bool:
+    api = ApiClient(url, token="")
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if api.healthy():
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def start_web_process(base_url: str = BASE_URL) -> bool:
     """Start inferencedeck-web in the background when it isn't running locally.
 
@@ -367,32 +724,36 @@ def start_web_process(base_url: str = BASE_URL) -> bool:
     """
 
     parsed = urlparse(base_url)
-    host = parsed.hostname or "127.0.0.1"
-    if host.lower() not in LOOPBACK_HOSTS:
+    if not is_local_url(base_url):
         return False
-    python = sys.executable
+    spawn_service("inferencedeck-web", "inferencedeck.webui",
+                  ["--host", parsed.hostname or "127.0.0.1", "--port", str(parsed.port or 8716)], "web.log")
+    return wait_healthy(base_url)
+
+
+def ensure_web(api: ApiClient) -> None:
+    if not api.healthy() and os.environ.get("INFERENCEDECK_TRAY_START_WEB", "1") != "0":
+        start_web_process()
+
+
+def open_path(path: str | os.PathLike) -> None:
+    """Open a file (or, off Windows, a URL) in whatever the desktop uses for it."""
     if is_windows():
-        # pythonw has no console, so nothing flashes even for a moment.
-        pythonw = os.path.join(os.path.dirname(python), "pythonw.exe")
-        python = pythonw if os.path.isfile(pythonw) else python
-    log_path = cache_dir() / "logs" / "web.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as log:
+        os.startfile(path)  # type: ignore[attr-defined]
+    else:
         subprocess.Popen(
-            [python, "-m", "inferencedeck.webui", "--host", host, "--port", str(parsed.port or 8716)],
-            stdout=log,
-            stderr=log,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            creationflags=NO_WINDOW.get("creationflags", 0),  # CREATE_NO_WINDOW on Windows
+            ["open" if sys.platform == "darwin" else "xdg-open", str(path)],
+            start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # Never Windows, so there is no console window to hide with CREATE_NO_WINDOW.
         )
-    api = ApiClient(base_url)
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if api.healthy():
-            return True
-        time.sleep(0.5)
-    return False
+
+
+def config_file() -> str:
+    """config.json's path, created with the current defaults if there is none yet."""
+    path = _config_path(None)
+    if not path.is_file():
+        AppConfig().save()
+    return str(path)
 
 
 ICON_COLOURS = {"running": "#37b66b", "paused": "#d9a441", "idle": "#6b7a8f", "error": "#d95b65"}
@@ -423,101 +784,37 @@ def remote_label(remote: dict[str, Any]) -> str:
     return f"{name} ({summary})" if summary else name
 
 
-def build_menu(pystray: Any, controller: TrayController, open_web: Callable[[], None], quit_tray: Callable[[], None]):
-    Item, Menu = pystray.MenuItem, pystray.Menu
-    st = lambda: controller.state  # noqa: E731 - always read the latest state
+def build_menu(pystray: Any, controller: TrayController, open_web: Callable[..., None], quit_tray: Callable[[], None]):
+    """The shared menu (tray_menu.py) as a pystray menu that is rebuilt from the latest state."""
+    from .tray_menu import Shell, menu_entries, pystray_items
 
-    # pystray picks how to call an action from its argument count, defaults
-    # included, so per-item values are bound by closures, not default args.
-    def start_action(mode: str) -> Callable[[], None]:
-        return lambda: controller.start(mode)
+    def show_command(command: str) -> None:
+        copied = copy_to_clipboard(command)
+        controller.notify("Active command copied to the clipboard." if copied else command)
 
-    def remote_action(remote: dict[str, Any]) -> Callable[[], None]:
-        return lambda: controller.toggle_remote(remote)
+    shell = Shell(open_web=open_web, open_url=lambda url: webbrowser.open(url), open_path=open_path, show_command=show_command, quit=quit_tray)
+    return pystray.Menu(lambda: pystray_items(pystray, menu_entries(controller, shell), menu_text))
 
-    def context_action(size: int) -> Callable[[], None]:
-        return lambda: controller.set_context(size)
 
-    def context_checked(size: int) -> Callable[[Any], bool]:
-        return lambda _item: st().ctx_size == size
-
-    def profile_items():
-        profiles = st().profiles
-        if not profiles:
-            yield Item("No profiles found", None, enabled=False)
-        for p in profiles:
-            label = f"{p.get('name') or p.get('mode')} — {(p.get('model') or {}).get('name') or 'unresolved'}"
-            yield Item(
-                menu_text(label),
-                start_action(str(p.get("mode"))),
-                enabled=bool(p.get("launchable")) and not st().remote_active,
-            )
-
-    def remote_items():
-        for r in st().remotes:
-            suffix = " — active" if r.get("enabled") else "" if r.get("selectable") else f" — set ${r.get('api_key_env')}"
-            yield Item(
-                menu_text(f"{remote_label(r)}{suffix}"),
-                remote_action(r),
-                checked=lambda _item, on=bool(r.get("enabled")): on,
-                enabled=bool(r.get("enabled") or r.get("selectable")),
-            )
-        yield Menu.SEPARATOR
-        yield Item("Disable all remote/cloud models", lambda: controller.disable_remotes())
-
-    def open_release(url: str) -> Callable[[], None]:
-        return lambda: webbrowser.open(url)
-
-    def update_items():
-        for update in available_updates(controller.updates):
-            url = release_url(update)
-            yield Item(menu_text(update_entry_label(update)), open_release(url) if url else None, enabled=bool(url))
-        yield Menu.SEPARATOR
-        yield Item("Check now", lambda: controller.check_updates(refresh=True))
-
-    def context_items():
-        for size in CONTEXT_PRESETS:
-            yield Item(
-                f"{size // 1024}K",
-                context_action(size),
-                checked=context_checked(size),
-                radio=True,
-            )
-
-    def copy_command() -> None:
-        command = controller.active_command()
-        if command and copy_to_clipboard(command):
-            controller.notify("Active command copied to the clipboard.")
-        elif command:
-            controller.notify(command)
-
-    return Menu(
-        Item(lambda _item: menu_text(st().status_text()), None, enabled=False),
-        Menu.SEPARATOR,
-        Item("Open Web UI", lambda: open_web(), default=True),
-        Menu.SEPARATOR,
-        Item("Start profile", Menu(profile_items)),
-        Item(menu_text("Remote & cloud models"), Menu(remote_items)),
-        Item("Pause (model stays in VRAM)", lambda: controller.act("suspend"), enabled=lambda _i: st().live),
-        Item("Resume", lambda: controller.act("resume"), enabled=lambda _i: st().paused),
-        Item("Release GPU", lambda: controller.act("release"), enabled=lambda _i: st().alive),
-        Item("Restore", lambda: controller.act("restore"), enabled=lambda _i: st().parked),
-        Item(menu_text("Reload & restart"), lambda: controller.act("restart"), enabled=lambda _i: st().live),
-        Item("Context size", Menu(context_items), enabled=lambda _i: st().live or st().parked),
-        Item(
-            lambda _i: "Forget released server" if st().parked else "Stop server",
-            lambda: controller.act("stop"),
-            enabled=lambda _i: st().active is not None,
-        ),
-        Menu.SEPARATOR,
-        Item("Copy active command", copy_command, enabled=lambda _i: st().alive),
-        Item(lambda _i: menu_text(updates_label(controller.updates, controller.updates_error)), Menu(update_items)),
-        Menu.SEPARATOR,
-        Item("Exit tray", lambda: quit_tray()),
-    )
+def run_poll(controller: TrayController, stop: threading.Event) -> None:
+    """Keep the controller's state current until ``stop`` is set."""
+    auth_delay = 0.0
+    while not stop.is_set():
+        try:
+            controller.refresh()
+            if controller.updates_due():
+                controller.check_updates()
+        except Exception as exc:  # one bad update must not freeze the tray for good
+            sys.stderr.write(f"inferencedeck tray refresh failed: {exc}\n")
+        wait, auth_delay = next_poll_delay(controller.state, auth_delay)
+        stop.wait(wait)
 
 
 def main() -> int:
+    if sys.platform.startswith("linux"):
+        from . import tray_gtk
+
+        return tray_gtk.main()
     try:
         import pystray
     except ImportError:
@@ -525,8 +822,7 @@ def main() -> int:
         return 1
 
     api = ApiClient()
-    if not api.healthy() and os.environ.get("INFERENCEDECK_TRAY_START_WEB", "1") != "0":
-        start_web_process()
+    ensure_web(api)
 
     icon = pystray.Icon("inferencedeck", make_icon_image("idle"), "InferenceDeck")
     stop = threading.Event()
@@ -537,8 +833,17 @@ def main() -> int:
         except Exception:  # notifications are best effort
             pass
 
+    drawn: list[Any] = [None]
+
     def on_change() -> None:
+        from .tray_menu import signature
+
         state = controller.state
+        # Redraw only what changed: rebuilding the menu disturbs one that is open.
+        look = (state.kind, state.status_text(), signature(controller))
+        if look == drawn[0]:
+            return
+        drawn[0] = look
         icon.icon = make_icon_image(state.kind)
         # Plain ASCII: some tray backends (X11) can't encode other characters in a tooltip.
         icon.title = f"InferenceDeck - {state.status_text()}".replace("\u2014", "-")[:127]
@@ -550,20 +855,11 @@ def main() -> int:
         stop.set()
         icon.stop()
 
-    icon.menu = build_menu(pystray, controller, lambda: webbrowser.open(api.base_url), quit_tray)
+    icon.menu = build_menu(pystray, controller, lambda page="": webbrowser.open(api.base_url + page), quit_tray)
 
     def poll(_icon: Any) -> None:
         _icon.visible = True
-        auth_delay = 0.0
-        while not stop.is_set():
-            try:
-                controller.refresh()
-                if controller.updates_due():
-                    controller.check_updates()
-            except Exception as exc:  # one bad update must not freeze the tray for good
-                sys.stderr.write(f"inferencedeck tray refresh failed: {exc}\n")
-            wait, auth_delay = next_poll_delay(controller.state, auth_delay)
-            stop.wait(wait)
+        run_poll(controller, stop)
 
     icon.run(setup=poll)
     return 0

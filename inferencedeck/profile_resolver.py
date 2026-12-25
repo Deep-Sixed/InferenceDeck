@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import AppConfig
 from .estimates import recommend_jinja
 from .inventory import build_inventory
 from .manifest import load_profiles
@@ -33,6 +35,8 @@ class ResolvedProfile:
     warnings: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     params: dict[str, Any] = field(default_factory=dict)
+    # True for a model file no profile covers, offered with default settings.
+    auto: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -208,7 +212,7 @@ def _validate_resolved(profile: ModelProfile, model: ModelFile | None, params: d
     missing: list[str] = []
     if not model:
         missing.append("model")
-    if confidence < 0.45 and model:
+    if confidence < CONFIDENT_MATCH and model:
         warnings.append(f"Low-confidence model match ({confidence:.2f}); confirm before launching.")
 
     text = " ".join([profile.mode, profile.name, profile.description]).lower()
@@ -242,10 +246,64 @@ def _validate_resolved(profile: ModelProfile, model: ModelFile | None, params: d
     return not missing, warnings, missing
 
 
+# Below this a profile's model match is only a guess (see _validate_resolved).
+CONFIDENT_MATCH = 0.45
+# Smaller GGUFs are vocab files, adapters and the like, not models to chat with.
+MIN_AUTO_MODEL_BYTES = 100 * 1024 * 1024
+AUTO_CTX_SIZE = 8192
+
+
+def _auto_modes(models: list[ModelFile], taken: set[str]) -> dict[str, str]:
+    """Model path -> profile mode: the file name, plus the model id where that isn't unique."""
+    slugs = {m.path: re.sub(r"[^A-Za-z0-9._-]+", "-", Path(m.path).stem).strip("-.") or "model" for m in models}
+    counts: dict[str, int] = {}
+    for slug in slugs.values():
+        counts[slug.lower()] = counts.get(slug.lower(), 0) + 1
+    return {
+        m.path: slugs[m.path]
+        if counts[slugs[m.path].lower()] == 1 and slugs[m.path].lower() not in taken
+        else f"{slugs[m.path]}-{m.id[:8]}"
+        for m in models
+    }
+
+
+def auto_profiles(models: list[ModelFile], resolved: list[ResolvedProfile]) -> list[ResolvedProfile]:
+    """A startable profile for each model file that no profile runs, so any downloaded model can be picked."""
+    covered = {p.model["path"] for p in resolved if p.model and p.launchable and p.confidence >= CONFIDENT_MATCH}
+    # MTP files are draft models for another model; they can't run on their own.
+    wanted = [m for m in models if m.format == "GGUF" and m.path not in covered
+              and m.size_bytes >= MIN_AUTO_MODEL_BYTES and "mtp" not in Path(m.path).name.lower()]
+    if not wanted:
+        return []
+    config = AppConfig.load()
+    modes = _auto_modes(wanted, {p.mode.lower() for p in resolved})
+    result = []
+    for model in wanted:
+        profile = ModelProfile(
+            mode=modes[model.path], name=Path(model.path).stem, description="", script=None, script_path=None,
+            script_exists=False, model_path=model.path, model_exists=True,
+            recommended_params={
+                "host": config.default_host, "port": config.default_port, "ctx_size": AUTO_CTX_SIZE,
+                "threads": max(1, (os.cpu_count() or 4) // 2), "gpu_layers": 999,
+                "cache_type_k": "f16", "cache_type_v": "f16",
+            },
+        )
+        incomplete = bool(model.split_total and model.warnings)
+        result.append(ResolvedProfile(
+            mode=profile.mode, name=profile.name, description=profile.description, profile=profile.to_dict(),
+            model=model.to_dict(), launchable=not incomplete, confidence=1.0, warnings=list(model.warnings),
+            missing=["model parts"] if incomplete else [], params=_resolved_params(profile), auto=True,
+        ))
+    return result
+
+
 def resolve_profiles(
     project_root: str | Path | None = None,
     model_dirs: list[str | Path] | None = None,
+    *,
+    include_auto: bool = False,
 ) -> list[ResolvedProfile]:
+    """Profiles from models.json matched to local models; ``include_auto`` adds the models none of them runs."""
     root = Path(project_root).expanduser().resolve() if project_root else find_project_root()
     model_paths = [Path(path).expanduser() for path in model_dirs] if model_dirs else None
     profiles = load_profiles(root)
@@ -273,7 +331,7 @@ def resolve_profiles(
                 params=params,
             )
         )
-    return resolved
+    return resolved + auto_profiles(models, resolved) if include_auto else resolved
 
 
 def resolved_inventory(

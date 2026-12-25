@@ -23,8 +23,7 @@ InferenceDeck is a clean continuation of the portable core developed in the earl
 ### Frontends
 
 - Local browser control panel (`inferencedeck-web`).
-- Python system tray for Windows and macOS (`inferencedeck-tray`, see `frontends/windows/`). No .NET runtime needed.
-- Linux GTK/AyatanaAppIndicator tray under `frontends/linux/`.
+- System tray that fronts everything InferenceDeck does (see [System tray](#system-tray)): `inferencedeck-tray` on Windows and macOS, `frontends/linux/` on Linux. No .NET runtime needed.
 - All frontends use the same InferenceDeck control API; they do not duplicate model discovery or server-management logic.
 
 ### Remote and cloud endpoints
@@ -70,6 +69,11 @@ The trays verify the certificate, so use one they trust (for example a Tailscale
 - Machine-specific EVECOR paths, systemd units, Windows task definitions, credentials, or private endpoint addresses.
 
 ## Install
+
+Prerequisite: [Tailscale](https://tailscale.com/download), installed and signed in on every
+machine that should share models. It is how one machine reaches a model running on another,
+over an encrypted connection. The tray and web UI say so when it isn't connected. Models on
+the same machine work without it.
 
 From a checkout (InferenceDeck is not published on PyPI):
 
@@ -404,7 +408,54 @@ This one process serves the web UI and the control API (`/api/*`) and is the onl
 process that changes tracked server state. The Windows and Linux trays talk to it
 at `INFERENCEDECK_URL` (default `http://127.0.0.1:8716`).
 
-Server controls (the same in the web UI and both trays):
+### System tray
+
+The tray is the front end for everything below. Its menu is defined once
+(`inferencedeck/tray_menu.py`) and drawn natively on Windows, macOS and Linux, so every
+platform has the same items:
+
+| Menu | What it does |
+|---|---|
+| **Model** | Every model on this machine, with its size. Picking one switches to it: the loaded model is released once its gateway requests finish. |
+| **Start** *(last model)* | Starts the model that last loaded successfully, at the context size it had. |
+| **Start alongside** | Starts a model next to the running one, optionally with a sampling preset. |
+| **Remote & cloud models** | Uses a model on another machine or a cloud API instead of a local one. |
+| Server controls, **Other servers** | The controls in the next table, for every running or released server. |
+| **Open chat UI**, **Live logs**, **Open log file** | The running server's chat page and its log. |
+| **Performance** | Benchmark, GPU fit check and recent results. |
+| **llama.cpp runtime** | Which llama.cpp build to use. |
+| **Machines** | What each fleet machine is running, and which one suits a model (needs `fleet_peers`). |
+| **Gateway** | Starts the OpenAI/Anthropic-compatible gateway. |
+| **Download models…** | Opens the web UI's Hugging Face download page. |
+| **Runtime updates**, **System**, **Open config file** | Updates, hardware and Tailscale state, and `config.json`. |
+
+A model file needs no profile: any GGUF of 100 MB or more that no profile runs is offered
+with default settings (8K context, all layers on the GPU). Give it a profile in
+`models.json` to change them.
+
+When a model doesn't fit in GPU memory, a **⚠** item appears at the top of the menu with the
+choices: release the other model, use one of your other machines, or start anyway.
+
+### Running big models on another machine
+
+A machine whose GPU can't hold a model can use one running elsewhere on your tailnet. On
+the machine with the bigger GPU, serve the model on its Tailscale address with
+`llama-server`, or with LM Studio's server (turn on serving to the network). Then add an endpoint file on each
+smaller machine, in `remote_endpoints/` under the config folder:
+
+```json
+{"displayName": "Gemma 12B", "provider": "openai", "lane": "remote_host", "host": "Big PC",
+ "transport": "tailscale", "baseUrl": "http://big-pc.your-tailnet.ts.net:1234/v1", "model": "gemma-12b"}
+```
+
+It then appears under **Remote & cloud models**, and is offered when a model is too big for
+the local GPU. Any machine that joins the tailnet can be used this way, including a
+temporary one such as a hosted notebook, while it is running. Give the server an API key (`apiKeyEnv`) if
+others share your tailnet.
+
+### Server controls
+
+The same in the web UI and the tray:
 
 | Control | What it does |
 |---|---|
@@ -423,7 +474,7 @@ port.
 InferenceDeck can release a server's GPU (the same as **Release GPU**) once it has
 gone a set time without requests; **Restore** starts it again with the same settings.
 It is off by default. Set a default for all servers with `idle_release_seconds` in the
-app config, or per server with the **Auto-release** buttons in the web UI (`POST
+app config, or per server with **Auto-release** in the web UI or tray (`POST
 /api/idle` with `server_id` and `seconds`, or `null` to use the default). A profile
 param or launch override named `idle_release_seconds` sets it at start.
 
@@ -902,7 +953,7 @@ The gateway serves plain HTTP only; it has no `--certfile` option. For use acros
 python -m unittest discover -s tests -v
 ```
 
-CI exercises Python 3.10 and 3.12 on Linux, Windows, and macOS, including the tray's menu logic. A separate job syntax-checks the Linux tray.
+CI exercises Python 3.10 and 3.12 on Linux, Windows, and macOS, including the tray's menu logic. A separate job runs the Linux tray's menu on GTK.
 
 ## Provenance
 

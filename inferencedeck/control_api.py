@@ -256,6 +256,8 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, self.control_plane.runtime())
             elif parsed.path == "/api/telemetry":
                 self._json(HTTPStatus.OK, self.control_plane.telemetry())
+            elif parsed.path == "/api/tailscale":
+                self._json(HTTPStatus.OK, self.control_plane.tailscale())
             elif parsed.path == "/api/fleet":
                 self._json(HTTPStatus.OK, self.control_plane.fleet())
             elif parsed.path == "/api/fleet/placement":
