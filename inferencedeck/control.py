@@ -314,12 +314,17 @@ class ControlPlane:
             release_conflicts=release_conflicts, force=force,
         )
 
-    def switch(self, mode: str, *, drain_timeout: float | None = None) -> dict[str, Any]:
-        """Release the other local servers once their gateway requests finish, then load ``mode``."""
+    def switch(self, mode: str, *, drain_timeout: float | None = None, exclusive: bool = False) -> dict[str, Any]:
+        """Release the other local servers once their gateway requests finish, then load ``mode``.
+
+        ``exclusive`` releases them even when ``mode`` is already loaded.
+        """
         blocked = self._remote_blocks_local()
         if blocked:
             return blocked
-        extra = {} if drain_timeout is None else {"drain_timeout": drain_timeout}
+        extra: dict[str, Any] = {} if drain_timeout is None else {"drain_timeout": drain_timeout}
+        if exclusive:
+            extra["exclusive"] = True
         return switch_to(mode, project_root=self.project_root, model_dirs=self.model_dirs, **extra)
 
     def set_idle_release(self, server_id: str, seconds: int | None) -> dict[str, Any]:

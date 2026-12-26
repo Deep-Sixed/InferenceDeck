@@ -174,7 +174,9 @@ def resolve_download(
     if not variants:
         return {"success": False, "repo_id": repo_id, "error": f"{repo_id} has no GGUF model files.", "available": available}
 
-    matches = [v for v in variants if _variant_matches(v, pattern, quant)]
+    # An exact file path means that file, whatever else it would match as a pattern.
+    matches = ([v for v in variants if pattern in v["files"] and _variant_matches(v, None, quant)]
+               or [v for v in variants if _variant_matches(v, pattern, quant)])
     wanted = " and ".join(part for part in (f"quant {quant}" if quant else "", f"pattern {pattern!r}" if pattern else "") if part) or "no filter"
     if not matches:
         return {"success": False, "repo_id": repo_id, "error": f"No GGUF in {repo_id} matches {wanted}.", "available": available}
@@ -231,7 +233,9 @@ def download_model(
         return plan | {"success": False, "error": "Hugging Face CLI not found. Install it with 'pip install huggingface_hub'."}
     if any(path.startswith("-") for path in plan["files"]):
         return plan | {"success": False, "error": "Refusing a repo file name that starts with '-'."}
-    argv = [cli, "download", repo_id, *plan["files"], "--revision", revision]
+    # hf takes one file name literally but several as patterns, where "[" is special.
+    names = plan["files"] if len(plan["files"]) == 1 else [name.replace("[", "[[]") for name in plan["files"]]
+    argv = [cli, "download", repo_id, *names, "--revision", revision]
     if dest_dir:
         argv.extend(["--local-dir", str(dest_dir)])
     try:

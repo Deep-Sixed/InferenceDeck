@@ -122,6 +122,11 @@ class ControlApiTests(unittest.TestCase):
         self.assertEqual(self._switch({"mode": "llama", "drain_timeout": 30})[0], 200)
         self.control.switch.assert_called_once_with("llama", drain_timeout=30)
 
+    def test_switch_can_be_exclusive(self) -> None:
+        self.control.switch.return_value = {"success": True}
+        self._switch({"mode": "llama", "exclusive": True})
+        self.control.switch.assert_called_once_with("llama", drain_timeout=None, exclusive=True)
+
     def test_busy_switch_is_409(self) -> None:
         self.control.switch.return_value = {"success": False, "reason": "switch_busy", "error": "still serving qwen"}
         self.assertEqual(self._switch({"mode": "llama"})[0], 409)

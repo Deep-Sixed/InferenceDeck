@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -105,6 +106,15 @@ class PlanStartTests(unittest.TestCase):
         plan = gpu_budget.plan_start(8000, HW_24G, [_server("vllm", None)])
         self.assertEqual(len(plan["warnings"]), 1)
 
+    def test_a_live_reading_with_an_unsized_server_is_not_too_big(self) -> None:
+        # KoboldCpp and others have no estimate; the 4000 MiB free is with one loaded.
+        kobold = {"id": "k", "mode": "kobold", "running": True, "status": "running", "estimated_vram_mib": None}
+        plan = gpu_budget.plan_start(8000, HW_24G, [kobold, _server("a", 1000)], live_free=4000)
+        self.assertEqual((plan["status"], set(plan["release"])), ("conflict", {"k", "a"}))
+        self.assertEqual(gpu_budget.plan_start(8000, HW_24G, [kobold], live_free=4000, busy={"k": 1})["status"], "busy")
+        self.assertEqual(gpu_budget.plan_start(30000, HW_24G, [kobold], live_free=4000)["status"], "too_big")
+        self.assertEqual(gpu_budget.plan_start(8000, HW_24G, [kobold, _server("a", 9000)], live_free=4000)["release"], ["a"])
+
     def test_unified_memory_capacity(self) -> None:
         hw = {"primary_gpu": {"unified_memory": True}, "memory": {"unified": True, "total_bytes": 64 * GIB}}
         plan = gpu_budget.plan_start(30000, hw, [_server("a", 20000)])
@@ -149,7 +159,7 @@ class LiveFreeTests(unittest.TestCase):
         self.assertEqual(cpu_with_projector, 0)
 
 
-class StartProfileVramTests(unittest.TestCase):
+class StartProfileCase(unittest.TestCase):
     """start_profile with a real (sleeper) process and a fake 24 GiB GPU."""
 
     def setUp(self) -> None:
@@ -220,6 +230,8 @@ class StartProfileVramTests(unittest.TestCase):
     def _start(self, **kwargs) -> dict:
         return server_manager.start_profile("qwen", wait_ready=False, **kwargs)
 
+
+class StartProfileVramTests(StartProfileCase):
     def test_conflict_is_refused_without_launching(self) -> None:
         self._track_other()
         result = self._start()
@@ -317,6 +329,39 @@ class StartProfileVramTests(unittest.TestCase):
                 mock.patch.object(server_manager, "probe_capabilities", return_value=None):
             restored = server_manager.restore_server("qwen-old", release_conflicts=True)
         self.assertTrue(restored["success"], restored)
+
+
+class PortTests(StartProfileCase):
+    """Which port a second server gets."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config.concurrent_vram_check = "off"
+        self.profile = {"model": {"path": "/m.gguf"}, "auto": True, "profile": {"recommended_params": {"port": 8080}}}
+        sleeper = [sys.executable, "-c", "import time;time.sleep(60)"]
+
+        def prepare(mode, root=None, dirs=None, overrides=None, config=None):
+            return {"success": True, "runtime": "llama.cpp", "profile": self.profile, "warnings": [],
+                    "params": {"host": "127.0.0.1", "port": (overrides or {}).get("port") or self.port},
+                    "command": {"argv": sleeper, "cwd": None, "warnings": []}}
+
+        server_manager.prepare_launch_command.side_effect = prepare  # type: ignore[attr-defined]
+        with socket.socket() as sock:  # a port nothing uses
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1] - 5
+        sid = self._track_other()
+        server_manager._update_server(sid, {"host": "127.0.0.1", "port": self.port})
+
+    def test_a_default_port_moves_to_the_next_free_one(self) -> None:
+        result = self._start()
+        self.assertTrue(result["success"], result)
+        self.assertGreater(result["server"]["port"], self.port)
+        self.assertNotIn("port", result["server"]["overrides"])  # Restore may use the usual one again
+
+    def test_a_port_someone_chose_is_kept(self) -> None:
+        self.assertIn("already used", self._start(overrides={"port": self.port})["error"])
+        self.profile["auto"] = False
+        self.assertIn("already used", self._start()["error"])
 
 
 class VramApiTests(unittest.TestCase):

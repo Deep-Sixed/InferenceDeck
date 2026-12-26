@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
@@ -147,6 +148,28 @@ def _same_listener(server: dict[str, Any], host: str, port: int) -> bool:
         return False
     other = str(server.get("host") or "")
     return other == host or other in WILDCARD_HOSTS or host in WILDCARD_HOSTS
+
+
+def _port_is_a_default(prepared: dict[str, Any], overrides: dict[str, Any] | None) -> bool:
+    """Nobody chose this launch's port, so another one will do."""
+    if (overrides or {}).get("port") is not None:
+        return False
+    resolved = prepared.get("profile") or {}
+    chosen = (resolved.get("profile") or {}).get("recommended_params")
+    return bool(resolved.get("auto")) or (chosen is not None and chosen.get("port") is None)
+
+
+def _next_free_port(host: str, after: int, servers: list[dict[str, Any]]) -> int | None:
+    """The first port above ``after`` that no tracked server in ``servers`` or other program listens on."""
+    for port in range(after + 1, min(after + 101, 65536)):
+        if any(_same_listener(s, host, port) for s in servers):
+            continue
+        try:
+            socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET).close()
+        except OSError:
+            continue
+        return port
+    return None
 
 
 def _windows_pid_alive(pid: int) -> bool:
@@ -968,11 +991,15 @@ def start_profile(
         host, port = str(params.get("host", "127.0.0.1")), int(params.get("port", 8080))
         # Servers stopped or released below free their ports first.
         leaving = set(to_release) | ({str(existing.get("id"))} if existing and existing.get("running") else set())
-        clash = next(
-            (s for s in list_servers()
-             if s.get("running") and str(s.get("id")) not in leaving and _same_listener(s, host, port)),
-            None,
-        )
+        staying = [s for s in list_servers() if s.get("running") and str(s.get("id")) not in leaving]
+        clash = next((s for s in staying if _same_listener(s, host, port)), None)
+        if clash and _port_is_a_default(prepared, overrides):
+            # Not saved in the server's overrides: a later Restore gets the usual port if it is free.
+            free = _next_free_port(host, port, staying)
+            moved = prepare_launch_command(mode, project_root, model_dirs, {**(overrides or {}), "port": free}) if free else {}
+            if moved.get("success"):
+                prepared = {**moved, "warnings": prepared["warnings"]}
+                params, port, clash = prepared["params"], int(free), None
         if clash:
             return {
                 "success": False,
