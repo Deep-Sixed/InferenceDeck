@@ -14,6 +14,7 @@ from typing import Any
 
 from .ir import (
     FINISH_STOP,
+    INCOMPLETE_STREAM,
     ChatRequest,
     ChatResult,
     ContentPart,
@@ -213,13 +214,14 @@ def from_wire(payload: dict[str, Any], model: str) -> ChatResult:
 
 def stream_events(lines: Iterable[bytes]) -> Iterator[StreamEvent]:
     """Canonical events from an OpenAI-format SSE byte stream."""
-    finish = ""
+    finish, done = "", False
     for raw in lines:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
             continue
         data = line[5:].strip()
         if data == "[DONE]":
+            done = True
             break
         try:
             chunk = json.loads(data)
@@ -244,6 +246,8 @@ def stream_events(lines: Iterable[bytes]) -> Iterator[StreamEvent]:
                 )
             if choice.get("finish_reason"):
                 finish = str(choice["finish_reason"])
+    if not done and not finish:
+        raise GatewayError(502, INCOMPLETE_STREAM)
     yield StreamEvent("finish", finish_reason=finish or FINISH_STOP)
 
 

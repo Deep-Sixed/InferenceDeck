@@ -337,6 +337,12 @@ def list_servers() -> list[dict[str, Any]]:
     return servers
 
 
+def _restore_in_progress(record: dict[str, Any]) -> bool:
+    """The process that claimed this record for Restore is still running."""
+    owner = record.get("restoring_by") or {}
+    return server_alive({"pid": owner.get("pid"), "pid_identity": owner.get("identity")})
+
+
 def prune_stale_servers() -> None:
     """Turn records whose process has exited into history.
 
@@ -346,9 +352,22 @@ def prune_stale_servers() -> None:
     trim_server_history drops the oldest history records.
     """
 
+    replaced: list[dict[str, Any]] = []
+
     def change(state: dict[str, Any]) -> bool:
         changed = False
-        for server in state["servers"]:
+        for server in list(state["servers"]):
+            if server.get("status") == RESTORING and not _restore_in_progress(server):
+                # Whoever was restoring it is gone. If the new server came up this
+                # record is spent; otherwise it goes back to being restorable.
+                if any(s.get("mode") == server.get("mode") and server_alive(s) for s in state["servers"]):
+                    state["servers"].remove(server)
+                    replaced.append(server)
+                else:
+                    server["status"] = PARKED
+                    server.pop("restoring_by", None)
+                changed = True
+                continue
             pid = server.get("pid")
             # server_alive also treats a PID now owned by another process as gone.
             if not pid or server_alive(server):
@@ -361,6 +380,7 @@ def prune_stale_servers() -> None:
         return changed
 
     _mutate_state(change)
+    _delete_logs(replaced)
 
 
 def trim_server_history(limit: int = 5) -> None:
@@ -430,6 +450,8 @@ def stop_server(server_id: str | None = None, mode: str | None = None, timeout: 
         _update_server(server["id"], {"status": "stopped", "running": False, "suspended": False, "stopped_at": _now()})
         return {"success": True, "message": f"Tracked PID {pid} is no longer running."}
 
+    # Tells a start still waiting for this server that it didn't fail on its own.
+    _update_server(server["id"], {"stop_requested": True})
     if is_windows():
         cmd = ["taskkill", "/PID", str(pid), "/T", "/F"]
     else:
@@ -672,6 +694,73 @@ def wait_until_ready(
             continue
         time.sleep(1)
     return False
+
+
+def _ready_patch(server: dict[str, Any]) -> dict[str, Any]:
+    """The record changes for a server that has just become ready."""
+    patch: dict[str, Any] = {"status": "running", "running": True, "ready_at": _now()}
+    caps = probe_capabilities(server["host"], server["port"])
+    if caps:
+        patch["capabilities"] = with_served(server.get("capabilities"), caps)
+        extra = _capability_warnings(caps, server.get("ctx_size"))
+        if extra:
+            patch["warnings"] = list(server.get("warnings") or []) + extra
+    return patch
+
+
+def _finish_start(server_id: str, patch: dict[str, Any], ready: bool) -> bool:
+    """Record how a start ended; False if the server was stopped or released meanwhile.
+
+    A start waits for minutes without holding a lock, so by now someone may have
+    stopped, released or paused the server. Their status wins over ours.
+    """
+    applied = False
+
+    def change(state: dict[str, Any]) -> bool:
+        nonlocal applied
+        record = next((s for s in state["servers"] if s.get("id") == server_id), None)
+        if record is None or record.get("status") in ("stopped", PARKED, RESTORING):
+            return False
+        if record.get("stop_requested") and not ready:
+            return False
+        applied = True
+        kept = {k: v for k, v in patch.items() if k != "status"} if record.get("suspended") else patch
+        record.update(kept)
+        return True
+
+    _mutate_state(change)
+    return applied
+
+
+def promote_late_servers() -> list[str]:
+    """Mark servers that became ready after their start stopped waiting as running.
+
+    Without this a slow load stays "startup_timeout" for good, and idle release
+    never looks at it. A "starting" record is only taken over once its start
+    must have given up (e.g. inferencedeck-web restarted while it waited).
+    """
+    promoted = []
+    for server in list_servers():
+        if not server.get("running") or server.get("suspended"):
+            continue
+        if server.get("status") == "starting":
+            limit = READY_TIMEOUT_SECONDS.get(server.get("runtime") or "llama.cpp", DEFAULT_READY_TIMEOUT_SECONDS)
+            try:
+                age = time.time() - datetime.fromisoformat(str(server.get("started_at"))).timestamp()
+            except ValueError:
+                continue
+            if age < limit + 60:
+                continue
+        elif server.get("status") != "startup_timeout":
+            continue
+        base = http_base(server.get("host"), int(server.get("port") or 8080))
+        status = _probe_status(base + "/health")
+        if status in {404, 405, 501}:
+            status = _probe_status(base + "/v1/models")
+        if status is not None and 200 <= status < 300 and _finish_start(server["id"], _ready_patch(server), True):
+            emit_event("server.ready", server)
+            promoted.append(server["id"])
+    return promoted
 
 
 def parse_props(props: dict[str, Any]) -> dict[str, Any]:
@@ -1112,23 +1201,21 @@ def start_profile(
     if wait_ready:
         launched = time.monotonic()
         ready = wait_until_ready(server["host"], server["port"], proc.pid, ready_timeout_seconds)
-        if ready:
-            emit_event("server.ready", server, startup_seconds=round(time.monotonic() - launched, 3))
-        else:
-            emit_event("server.start_failed", server, reason="startup_timeout", waited_seconds=round(time.monotonic() - launched, 3))
-        patch: dict[str, Any] = {
-            "status": "running" if ready else "startup_timeout",
-            "running": pid_is_running(proc.pid),
-            "ready_at": _now() if ready else None,
+        waited = round(time.monotonic() - launched, 3)
+        patch = _ready_patch(server) if ready else {
+            "status": "startup_timeout", "running": pid_is_running(proc.pid), "ready_at": None,
         }
+        if not _finish_start(server_id, patch, ready):
+            return {
+                "success": False,
+                "error": f"'{mode}' was stopped or released before it finished loading.",
+                "reason": "stopped",
+                "server": _find_server(server_id),
+            }
         if ready:
-            caps = probe_capabilities(server["host"], server["port"])
-            if caps:
-                patch["capabilities"] = with_served(server.get("capabilities"), caps)
-                extra = _capability_warnings(caps, server.get("ctx_size"))
-                if extra:
-                    patch["warnings"] = list(server["warnings"]) + extra
-        _update_server(server_id, patch)
+            emit_event("server.ready", server, startup_seconds=waited)
+        else:
+            emit_event("server.start_failed", server, reason="startup_timeout", waited_seconds=waited)
         if not ready:
             return {
                 "success": False,
@@ -1225,6 +1312,7 @@ def restore_server(
         for record in state["servers"]:
             if record.get("id") == server_id and record.get("status") == PARKED:
                 record["status"] = RESTORING
+                record["restoring_by"] = {"pid": os.getpid(), "identity": process_identity(os.getpid())}
                 claimed.update(record)
                 return True
         return False
@@ -1235,21 +1323,26 @@ def restore_server(
         return {"success": False, "error": "No parked server matched the request."}
     spec = claimed.get("restart") or {}
     merged = {**(spec.get("overrides") or {}), **(overrides or {})}
-    result = start_profile(
-        str(spec.get("mode") or claimed.get("mode") or ""),
-        project_root=project_root,
-        model_dirs=model_dirs,
-        overrides=merged or None,
-        release_conflicts=release_conflicts,
-        force=force,
-    )
+    try:
+        result = start_profile(
+            str(spec.get("mode") or claimed.get("mode") or ""),
+            project_root=project_root,
+            model_dirs=model_dirs,
+            overrides=merged or None,
+            release_conflicts=release_conflicts,
+            force=force,
+        )
+    except BaseException:
+        _update_server(server_id, {"status": PARKED, "restoring_by": None})
+        raise
     started = result.get("server") or {}
-    if result.get("success") or started.get("running"):
-        # A server is up (even if it missed the readiness deadline); the parked record is spent.
+    if result.get("success") or started.get("running") or started.get("status") == PARKED:
+        # A server is up (even if it missed the readiness deadline), or was released
+        # again while loading and has a parked record of its own; this one is spent.
         _remove_server(server_id)
         emit_event("server.restored", claimed, new_server_id=started.get("id"))
     else:
-        _update_server(server_id, {"status": PARKED})
+        _update_server(server_id, {"status": PARKED, "restoring_by": None})
     return result
 
 

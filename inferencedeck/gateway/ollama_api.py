@@ -17,6 +17,7 @@ from .ir import (
     FINISH_LENGTH,
     FINISH_STOP,
     FINISH_TOOL_CALLS,
+    INCOMPLETE_STREAM,
     ChatRequest,
     ChatResult,
     GatewayError,
@@ -185,4 +186,4 @@ def stream_events(lines: Iterable[bytes]) -> Iterator[StreamEvent]:
             yield StreamEvent("usage", usage=_usage(chunk))
             yield StreamEvent("finish", finish_reason=_finish(str(chunk.get("done_reason") or ""), tool_count > 0))
             return
-    yield StreamEvent("finish", finish_reason=FINISH_TOOL_CALLS if tool_count else FINISH_STOP)
+    raise GatewayError(502, INCOMPLETE_STREAM)

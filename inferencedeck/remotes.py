@@ -179,7 +179,7 @@ def _from_data(path: Path, data: Any) -> RemoteEndpoint:
     api_key_env = str(data.get("apiKeyEnv") or "").strip()
     display_name = str(data.get("displayName") or model or path.stem).strip()
     raw_enabled = data.get("enabled", False)
-    lane = str(data.get("lane") or (LANE_REMOTE_HOST if provider in SELF_HOSTED_PROVIDERS else LANE_TRUE_CLOUD)).strip().lower()
+    lane = str(data.get("lane") or (LANE_REMOTE_HOST if provider.lower() in SELF_HOSTED_PROVIDERS else LANE_TRUE_CLOUD)).strip().lower()
     error = ""
     if "apiKey" in data or "api_key" in data:
         error = "API keys must not be stored in endpoint configuration"
@@ -205,10 +205,14 @@ def _from_data(path: Path, data: Any) -> RemoteEndpoint:
     context = data.get("contextSize")
     try:
         context_size = int(context) if context is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         context_size = None
         error = error or "contextSize must be an integer"
-    tags = tuple(str(tag) for tag in (data.get("tags") or []) if str(tag).strip())
+    raw_tags = data.get("tags") or []
+    if not isinstance(raw_tags, list):
+        error = error or "tags must be a list of strings"
+        raw_tags = []
+    tags = tuple(str(tag) for tag in raw_tags if str(tag).strip())
     raw_aliases = data.get("aliases") or []
     if not isinstance(raw_aliases, list) or not all(isinstance(a, str) for a in raw_aliases):
         error = error or "aliases must be a list of strings"

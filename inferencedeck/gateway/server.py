@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import secrets
 import time
 from collections.abc import Callable, Iterator
 from http import HTTPStatus
@@ -32,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ..auth import SOCKET_TIMEOUT_SECONDS, AuthState, host_header_ok, request_client, validate_bind_security
+from ..auth import SOCKET_TIMEOUT_SECONDS, AuthState, host_header_ok, request_client, same_header_secret, validate_bind_security
 from ..config import AppConfig
 from ..inflight import Tracker, tracker
 from . import anthropic_api, openai_api
@@ -106,7 +105,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         supplied = (
             bearer[7:].strip() if bearer.lower().startswith("bearer ") else ""
         ) or self.headers.get("x-api-key", "") or self.headers.get("X-Auth-Token", "")
-        return bool(supplied) and secrets.compare_digest(supplied, self.auth_state.token)
+        return bool(supplied) and same_header_secret(supplied, self.auth_state.token)
 
     def _client(self) -> str:
         # Same throttle key as the control API: X-Forwarded-For only from a trusted proxy.

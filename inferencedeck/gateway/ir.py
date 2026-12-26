@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 # Finish reasons, in canonical form. Adapters map their API's names onto these.
+# A stream that ended without saying so: the engine died or was stopped mid-reply.
+INCOMPLETE_STREAM = "upstream closed the connection before the reply was finished"
 FINISH_STOP = "stop"
 FINISH_LENGTH = "length"
 FINISH_TOOL_CALLS = "tool_calls"

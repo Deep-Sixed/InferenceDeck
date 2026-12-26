@@ -198,6 +198,20 @@ def token_from_environment() -> str:
         raise RuntimeError(f"Could not read INFERENCEDECK_TOKEN_FILE: {exc}") from exc
 
 
+def same_secret(supplied: str, expected: str) -> bool:
+    """Constant-time comparison; compare_digest itself refuses non-ASCII strings."""
+    return secrets.compare_digest(supplied.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass"))
+
+
+def same_header_secret(supplied: str, expected: str) -> bool:
+    """``same_secret`` for a header value, which http.server decodes as Latin-1 though clients may send UTF-8."""
+    try:
+        as_utf8 = supplied.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        as_utf8 = supplied
+    return same_secret(supplied, expected) | same_secret(as_utf8, expected)
+
+
 @dataclass
 class AuthState:
     username: str = field(default_factory=lambda: os.environ.get("INFERENCEDECK_USER", "admin").strip() or "admin")
@@ -231,8 +245,8 @@ class AuthState:
             self.enabled
             and bool(username)
             and bool(password)
-            and secrets.compare_digest(username, self.username)
-            and secrets.compare_digest(password, self.token)
+            and same_secret(username, self.username)
+            and same_secret(password, self.token)
         )
 
     def issue_session(self) -> str:
@@ -270,7 +284,7 @@ class AuthState:
         if not supplied:
             scheme, _, credentials = headers.get("Authorization", "").partition(" ")
             supplied = credentials.strip() if scheme.lower() == "bearer" else ""
-        return bool(supplied) and self.enabled and secrets.compare_digest(supplied, self.token)
+        return bool(supplied) and self.enabled and same_header_secret(supplied, self.token)
 
     def retry_after(self, client: str) -> int:
         """Seconds until ``client`` may try credentials again; 0 when not throttled."""

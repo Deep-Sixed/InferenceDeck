@@ -26,6 +26,8 @@ ASSET_TYPES = {
     "/download.js": "text/javascript; charset=utf-8",
 }
 
+TLS_HANDSHAKE_TIMEOUT_SECONDS = 10.0
+
 
 class WebRequestHandler(ControlRequestHandler):
     def _asset(self, path: str, content_type: str) -> None:
@@ -49,6 +51,22 @@ class WebRequestHandler(ControlRequestHandler):
         super().do_GET()
 
 
+class _TLSServer(ThreadingHTTPServer):
+    """Does each TLS handshake on the connection's own thread, with a time limit.
+
+    Handshaking inside accept() would let one client that connects and says
+    nothing hold up everyone else.
+    """
+
+    def finish_request(self, request, client_address) -> None:
+        request.settimeout(TLS_HANDSHAKE_TIMEOUT_SECONDS)
+        try:
+            request.do_handshake()
+        except OSError:
+            return  # not a TLS client, or a silent one
+        super().finish_request(request, client_address)
+
+
 def make_server(
     host: str = "127.0.0.1",
     port: int = 8716,
@@ -66,12 +84,12 @@ def make_server(
     handler.control_plane = control_plane or ControlPlane()
     handler.auth_state = auth
     handler.secure_cookies = bool(certfile)
-    server = ThreadingHTTPServer((host, port), handler)
+    server = (_TLSServer if certfile else ThreadingHTTPServer)((host, port), handler)
     if certfile:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certfile, keyfile or None)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     return server
 
 

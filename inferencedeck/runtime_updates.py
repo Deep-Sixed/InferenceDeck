@@ -44,6 +44,9 @@ class RuntimeUpdateInfo:
     release_url: str | None = None
     checked_at: float = 0.0
     notes: str | None = None
+    # False when the installed and latest versions couldn't be compared, so
+    # "no update" isn't a statement that this one is current.
+    comparable: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -112,6 +115,10 @@ def parse_version(value: str | None) -> tuple[int, ...] | None:
     build = re.match(r"^[a-z]+(\d+)$", cleaned.lower())
     if build:
         return (int(build.group(1)),)
+    # A sentence around the version, e.g. "ollama version is 0.12.3".
+    dotted = re.search(r"(?<![\w.])v?(\d+(?:\.\d+)+)", cleaned)
+    if dotted:
+        return tuple(int(part) for part in dotted.group(1).split("."))
     bare = re.search(r"(\d+)$", cleaned)
     if bare:
         return (int(bare.group(1)),)
@@ -144,6 +151,38 @@ def compare_versions(current: str | None, latest: str | None) -> int:
     if cur > nxt:
         return 1
     return 0
+
+
+# A shallow clone counts only the commits it has, so a tiny build number says
+# nothing about which build it is.
+MIN_LLAMA_BUILD = 1000
+
+
+def _llama_version(text: str | None) -> tuple[tuple[int, ...] | None, int | None]:
+    """(semantic version, build number) from a llama.cpp tag or ``--version`` line.
+
+    Tags are ``v1.2.0`` or ``b4500``; the binary prints ``version: 4500 (abc1234)``
+    or ``version: 1.2.0-dev (build 4500, commit abc1234)``.
+    """
+    cleaned = re.sub(r"^.*?version:\s*", "", str(text or "").strip(), flags=re.IGNORECASE)
+    semver = re.match(r"v?(\d+(?:\.\d+)+)", cleaned)
+    build = re.search(r"\(build (\d+)", cleaned) if semver else re.match(r"b?(\d+)\b", cleaned)
+    return (
+        tuple(int(part) for part in semver.group(1).split(".")) if semver else None,
+        int(build.group(1)) if build and int(build.group(1)) >= MIN_LLAMA_BUILD else None,
+    )
+
+
+def compare_llama_versions(current: str | None, latest: str | None) -> int | None:
+    """-1/0/1 comparing current to latest, or None when they can't be compared."""
+    (cur_version, cur_build), (new_version, new_build) = _llama_version(current), _llama_version(latest)
+    if new_version:
+        if cur_version:
+            return (cur_version > new_version) - (cur_version < new_version)
+        return -1 if cur_build else None  # build-only binaries predate version numbers
+    if new_build and cur_build:
+        return (cur_build > new_build) - (cur_build < new_build)
+    return None
 
 
 def github_release_api_url(repo: str, channel: str) -> str:
@@ -290,15 +329,18 @@ def _build_info(
     now: float,
 ) -> RuntimeUpdateInfo:
     latest = fetched.get("tag") if fetched.get("ok") else None
-    update_available = False
-    if latest:
-        update_available = compare_versions(current_version, latest) < 0
+    order: int | None = None
+    if latest and runtime_id in ("llama.cpp", "wsl-llama.cpp"):
+        order = compare_llama_versions(current_version, latest)
+    elif latest and parse_version(current_version) and parse_version(latest):
+        order = compare_versions(current_version, latest)
     return RuntimeUpdateInfo(
         runtime_id=runtime_id,
         runtime_name=runtime_label(runtime_id),
         current_version=current_version,
         latest_version=latest,
-        update_available=update_available,
+        update_available=order is not None and order < 0,
+        comparable=order is not None or not latest,
         channel=channel,
         release_url=fetched.get("release_url"),
         checked_at=now,
