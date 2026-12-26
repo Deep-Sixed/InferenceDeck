@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -91,7 +92,8 @@ class LifecycleTests(_LifecycleBase):
     def test_restore_is_claimed_once(self) -> None:
         sid = self._track()
         server_manager.release_gpu(server_id=sid)
-        server_manager._update_server(sid, {"status": server_manager.RESTORING})  # another request got there first
+        server_manager._update_server(sid, {"status": server_manager.RESTORING, "restoring_by": {
+            "pid": os.getpid(), "identity": server_manager.process_identity(os.getpid())}})  # another request got there first
         calls, fake = self._fake_start()
         with mock.patch.object(server_manager, "start_profile", fake):
             self.assertFalse(server_manager.restore_server(sid)["success"])

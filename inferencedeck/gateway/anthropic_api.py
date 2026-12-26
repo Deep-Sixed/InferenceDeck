@@ -18,6 +18,7 @@ from .ir import (
     FINISH_LENGTH,
     FINISH_STOP,
     FINISH_TOOL_CALLS,
+    INCOMPLETE_STREAM,
     ChatRequest,
     ChatResult,
     ContentPart,
@@ -387,7 +388,7 @@ def stream_events(lines: Iterable[bytes]) -> Iterator[StreamEvent]:
     """Canonical events from a Messages API SSE stream."""
     tool_index: dict[int, int] = {}  # content block index -> canonical tool-call index
     usage = Usage()
-    finish = FINISH_STOP
+    finish = ""
     for raw in lines:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
@@ -426,6 +427,9 @@ def stream_events(lines: Iterable[bytes]) -> Iterator[StreamEvent]:
             raise GatewayError(502, f"upstream: {error.get('message') or 'stream error'}",
                                "overloaded" if error.get("type") == "overloaded_error" else "api_error")
         elif kind == "message_stop":
+            finish = finish or FINISH_STOP
             break
+    if not finish:
+        raise GatewayError(502, INCOMPLETE_STREAM)
     yield StreamEvent("usage", usage=usage)
     yield StreamEvent("finish", finish_reason=finish)

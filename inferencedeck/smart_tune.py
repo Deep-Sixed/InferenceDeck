@@ -61,6 +61,8 @@ def _prefers_bf16_kv(hardware: dict[str, Any] | None) -> bool:
         return False
     if not any(marker in descriptor for marker in _BF16_BACKEND_MARKERS):
         return False
+    if "quadro rtx" in descriptor:
+        return False  # Turing: "Quadro RTX 4000" is not an "RTX 40"
     return any(marker in descriptor for marker in _BF16_GPU_MARKERS)
 
 

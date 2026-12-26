@@ -31,7 +31,7 @@ from typing import Any
 
 from .config import AppConfig
 from .inflight import Snapshot, snapshot
-from .server_manager import http_base, _update_server, list_servers, release_gpu
+from .server_manager import http_base, _update_server, list_servers, promote_late_servers, release_gpu
 
 DEFAULT_POLL_SECONDS = 15
 MAX_IDLE_RELEASE_SECONDS = 7 * 24 * 3600
@@ -167,6 +167,7 @@ def start_idle_monitor(
     def loop() -> None:
         while not stop_event.is_set():
             try:
+                promote_late_servers()
                 idle_monitor.check()
             except Exception:
                 # A bad poll (state file mid-write, odd /slots payload) must not
