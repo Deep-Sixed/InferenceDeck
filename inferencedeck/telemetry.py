@@ -13,7 +13,6 @@ same authentication as the rest of the API.
 from __future__ import annotations
 
 import os
-import shutil
 import threading
 import time
 import urllib.request
@@ -192,7 +191,7 @@ def _load_average() -> list[float] | None:
 
 def nvidia_gpu_samples() -> tuple[list[dict[str, Any]], dict[int, int]]:
     """Live NVIDIA GPU readings, and GPU memory in bytes per process ID."""
-    binary = shutil.which("nvidia-smi") or shutil.which("nvidia-smi.exe")
+    binary = hardware.find_nvidia_smi()
     if not binary:
         return [], {}
     result = hardware._run(

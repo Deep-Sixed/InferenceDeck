@@ -53,7 +53,7 @@ class CollectorTests(unittest.TestCase):
             _done("0, NVIDIA GeForce RTX 3090, 87, 18943, 24576, 71, 292.40, 1785\n1, Tesla P4, [N/A], 10, 7680, 40, [N/A], N/A\n"),
             _done("4242, 18000\n4242, 500\n"),
         ]
-        with mock.patch.object(telemetry.shutil, "which", return_value="nvidia-smi"), mock.patch.object(
+        with mock.patch.object(telemetry.hardware, "find_nvidia_smi", return_value="nvidia-smi"), mock.patch.object(
             telemetry.hardware, "_run", side_effect=outputs
         ):
             gpus, per_pid = telemetry.nvidia_gpu_samples()
@@ -65,7 +65,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(per_pid, {4242: 18500 * telemetry.MIB})
 
     def test_no_nvidia_smi_means_no_gpu_samples(self) -> None:
-        with mock.patch.object(telemetry.shutil, "which", return_value=None):
+        with mock.patch.object(telemetry.hardware, "find_nvidia_smi", return_value=None):
             self.assertEqual(telemetry.nvidia_gpu_samples(), ([], {}))
 
     @unittest.skipUnless(Path("/proc/self/stat").exists(), "needs /proc")
