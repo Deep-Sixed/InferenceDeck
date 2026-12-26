@@ -975,11 +975,14 @@ def estimate_tokens_per_second(
     ctx_factor = max(0.72, 1.0 - min(ctx, 262144) / 262144 * 0.18)
     batch = _float_or_none(params.get("batch_size")) or 512
     ubatch = _float_or_none(params.get("ubatch_size")) or 512
-    batch_factor = 1.0 + min(max(batch, 1), 2048) / 2048 * 0.05
+    # Tuning that speeds up the compute side only. It goes in before the bandwidth
+    # cap, because no setting makes the weights stream faster.
+    blended *= 1.0 + min(max(batch, 1), 2048) / 2048 * 0.05
+    if params.get("flash_attn", True) and ctx >= 8192:
+        blended *= 1.06
+    batch_factor = 1.0
     if ubatch < 256:
         batch_factor *= 0.92
-    if params.get("flash_attn", True) and ctx >= 8192:
-        batch_factor *= 1.06
     if not params.get("kv_offload", True) and layer_fraction > 0.5:
         batch_factor *= 0.74
     if not params.get("op_offload", True) and layer_fraction > 0.25:
@@ -992,11 +995,16 @@ def estimate_tokens_per_second(
     # cap (min), never a boost, and only trust "high" confidence when the cap
     # actually binds — having the numbers present is not the same as using them.
     bandwidth_bound = False
+    calibrated = True
+    model_gb = (_model_size_mib(model) or _model_size_mib({"params_b": model_params_b}) or 0.0) * 1024 * 1024 / 1e9
     if layer_fraction >= 1.0 and gpu_bandwidth_gbps and gpu_bandwidth_gbps > 0:
-        ceiling = _estimate_gpu_gpu_speed(gpu_bandwidth_gbps, gpu_name, model_params_b, quant_factor, layer_fraction)
+        ceiling = _estimate_gpu_speed(gpu_bandwidth_gbps, model_gb)
         if ceiling > 0 and ceiling < blended:
             blended = ceiling
             bandwidth_bound = True
+            # The calibration runs were GDDR cards with models of 2 GB and up. HBM
+            # cards (buses wider than 512 bits) reach a smaller share of their peak.
+            calibrated = model_gb >= 2 and (primary_gpu.get("vram_bus_width_bits") or 0) <= 512
     if layer_fraction < 1.0 and ram_bandwidth_gbps and ram_bandwidth_gbps > 0:
         ceiling = _estimate_ram_spill_speed(ram_bandwidth_gbps, model_params_b, layer_fraction)
         if ceiling > 0 and ceiling < blended:
@@ -1004,7 +1012,7 @@ def estimate_tokens_per_second(
             bandwidth_bound = True
 
     estimate = max(0.5, blended * ctx_factor * batch_factor)
-    if bandwidth_bound and model:
+    if bandwidth_bound and calibrated and model:
         confidence = "high"
     elif model and primary_gpu:
         confidence = "medium"
@@ -1041,26 +1049,18 @@ def estimate_tokens_per_second(
     }
 
 
-def _estimate_gpu_gpu_speed(gpu_bandwidth_gbps: float, gpu_name: str, model_params_b: float, quant_factor: float, layer_fraction: float) -> float:
-    """Estimate TPS based on GPU memory bandwidth bound."""
-    if model_params_b <= 0:
+# Fitted to 21 published toolcall-bench runs (llama.cpp v1.0.0) of dense models held
+# entirely in VRAM on an RTX 3060 Ti and an RTX 4070 Ti. Either card's fit predicts
+# the other's models of 2 GB and up to within about 15%.
+_GPU_BANDWIDTH_EFFICIENCY = 0.92
+_GPU_TOKEN_OVERHEAD_S = 0.002
+
+
+def _estimate_gpu_speed(gpu_bandwidth_gbps: float, model_gb: float) -> float:
+    """Decode tokens/s for a model fully in VRAM: stream the weights, plus a fixed cost per token."""
+    if gpu_bandwidth_gbps <= 0 or model_gb <= 0:
         return 0.0
-    model_size_mib = model_params_b * 1e9 * 4.8 / 8 / 1024 / 1024
-    
-    gpu_bw = gpu_bandwidth_gbps
-    if "4090" in gpu_name.lower():
-        gpu_bw = min(gpu_bw, 1000)
-    elif "3090" in gpu_name.lower():
-        gpu_bw = min(gpu_bw, 600)
-    elif "4080" in gpu_name.lower():
-        gpu_bw = min(gpu_bw, 450)
-    elif "4070" in gpu_name.lower():
-        gpu_bw = min(gpu_bw, 350)
-    
-    # gpu_bw is GB/s; bytes/s / bytes-per-token -> tokens/s
-    tps = (gpu_bw * 1000) / (model_size_mib * 1024 * 1024 / 1e6) * quant_factor * layer_fraction
-    tps = min(tps, gpu_bw / model_params_b * 500 * quant_factor)
-    return max(tps, 1.0)
+    return 1.0 / (model_gb / (gpu_bandwidth_gbps * _GPU_BANDWIDTH_EFFICIENCY) + _GPU_TOKEN_OVERHEAD_S)
 
 
 def _estimate_ram_spill_speed(ram_bandwidth_gbps: float, model_params_b: float, layer_fraction: float) -> float:
@@ -1069,7 +1069,7 @@ def _estimate_ram_spill_speed(ram_bandwidth_gbps: float, model_params_b: float, 
     ram_bandwidth_gbps is GB/s (bytes). Each token must stream the spilled
     fraction of the weights through host RAM (the slow path that dominates),
     so tps_ceiling = (RAM bytes/s) / (spilled model bytes per token). Weight
-    size assumes ~4.8 bits/param (Q4-class), matching _estimate_gpu_gpu_speed.
+    size assumes ~4.8 bits/param (Q4-class), as in _model_size_mib.
     """
     if ram_bandwidth_gbps <= 0 or model_params_b <= 0:
         return 0.0
