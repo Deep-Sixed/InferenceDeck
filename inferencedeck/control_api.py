@@ -361,7 +361,8 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 if drain is not None and (isinstance(drain, bool) or not isinstance(drain, (int, float))
                                           or not 0 <= drain <= MAX_DRAIN_TIMEOUT_SECONDS):
                     raise ValueError(f"drain_timeout must be a number from 0 to {MAX_DRAIN_TIMEOUT_SECONDS:g}")
-                payload = self.control_plane.switch(str(body.get("mode") or ""), drain_timeout=drain)
+                payload = self.control_plane.switch(str(body.get("mode") or ""), drain_timeout=drain,
+                                                    **({"exclusive": True} if body.get("exclusive") is True else {}))
             elif parsed.path == "/api/plan":
                 payload = self.control_plane.plan(str(body.get("mode") or ""), validate_overrides(body.get("overrides")))
             elif parsed.path == "/api/stop":

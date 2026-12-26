@@ -217,6 +217,14 @@ class SwitcherTests(unittest.TestCase):
         self.resolve("llama")
         self.assertEqual(self.api.prepared, [])
 
+    def test_exclusive_switch_releases_the_others_when_the_model_is_already_loaded(self) -> None:
+        self.api.servers[:] = [server("qwen"), server("llama", 8081)]
+        self.assertEqual(model_switch.switch_to("qwen", busy=lambda: {})["released"], [])
+        self.api.fail = "prepare"  # nothing is launched, so nothing needs checking
+        result = model_switch.switch_to("qwen", exclusive=True, busy=lambda: {})
+        self.assertEqual((result["success"], result["server"]["mode"], result["released"]), (True, "qwen", ["llama-id"]))
+        self.assertEqual([call for call, _ in self.api.calls], ["release"])
+
     def test_switch_waits_for_in_flight_requests(self) -> None:
         in_flight = {"qwen-id": 1}
         self.api.busy = lambda: dict(in_flight)

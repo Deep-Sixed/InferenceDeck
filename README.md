@@ -418,7 +418,7 @@ platform has the same items:
 |---|---|
 | **Model** | Every model on this machine, with its size. Picking one switches to it: the loaded model is released once its gateway requests finish. |
 | **Start** *(last model)* | Starts the model that last loaded successfully, at the context size it had. |
-| **Start alongside** | Starts a model next to the running one, optionally with a sampling preset. |
+| **Start alongside** | Starts a model next to the running one, optionally with a sampling preset. If the usual port is taken and the profile doesn't set its own `port`, the next free one is used. |
 | **Remote & cloud models** | Uses a model on another machine or a cloud API instead of a local one. |
 | Server controls, **Other servers** | The controls in the next table, for every running or released server. |
 | **Open chat UI**, **Live logs**, **Open log file** | The running server's chat page and its log. |

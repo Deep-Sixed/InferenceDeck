@@ -79,6 +79,25 @@ class ResolveDownloadTests(unittest.TestCase):
             self.assertFalse(hf_download.resolve_download(bad, files=REPO_FILES)["success"], bad)
 
 
+class ExactFileTests(unittest.TestCase):
+    FILES = [{"path": "m-Q4_K_M.gguf", "size": 1}, {"path": "old/m-Q4_K_M.gguf", "size": 1},
+             {"path": "n[x]-Q4_K_M.gguf", "size": 1}, {"path": "mmproj-F16.gguf", "size": 1}]
+
+    def test_an_exact_path_picks_that_file(self) -> None:
+        for path in ("m-Q4_K_M.gguf", "old/m-Q4_K_M.gguf", "n[x]-Q4_K_M.gguf"):
+            result = hf_download.resolve_download("o/r", pattern=path, files=self.FILES)
+            self.assertEqual(result.get("files", [None])[0], path, result)
+
+    def test_several_files_are_escaped_for_the_cli_and_one_is_not(self) -> None:
+        done = subprocess.CompletedProcess([], 0, stdout="/cache\n", stderr="")
+        for mmproj, expected in ((True, "n[[]x]-Q4_K_M.gguf"), (False, "n[x]-Q4_K_M.gguf")):
+            with mock.patch.object(hf_download, "list_repo_files", return_value=self.FILES), \
+                    mock.patch.object(hf_download, "find_hf_cli", return_value="hf"), \
+                    mock.patch.object(hf_download, "run_hidden", return_value=done) as run:
+                hf_download.download_model("o/r", pattern="n[x]-Q4_K_M.gguf", include_mmproj=mmproj)
+            self.assertIn(expected, run.call_args.args[0])
+
+
 class ListRepoFilesTests(unittest.TestCase):
     def test_follows_link_pagination(self) -> None:
         pages = {

@@ -170,7 +170,10 @@ def plan_start(
             f"Tight fit: about {need_mib} MiB needed, {available} MiB free, "
             f"leaving {headroom} MiB (target {target} MiB).",
         )
-    if headroom + freeable < 0:
+    # The live reading includes servers whose size isn't known, so what releasing
+    # them frees isn't either: only a launch bigger than the GPU is "too big" then.
+    unsized = bool(live_free is not None and unestimated and (capacity is None or need_mib <= capacity))
+    if headroom + freeable < 0 and not unsized:
         return done(
             "too_big",
             f"About {need_mib} MiB needed but only {available + freeable} MiB would be free even with "
@@ -187,8 +190,8 @@ def plan_start(
             continue
         release.append(other)
         headroom += other["estimated_vram_mib"]
-    if headroom < 0:
-        serving = [o for o in others if o["in_flight"] and o["estimated_vram_mib"]]
+    serving = [o for o in others if o["in_flight"] and (o["estimated_vram_mib"] or unsized)]
+    if headroom < 0 and serving:
         plan["busy"] = [o["id"] for o in serving]
         names = ", ".join(f"{o['mode'] or o['id']} ({o['in_flight']} running)" for o in serving)
         return done(
@@ -196,10 +199,12 @@ def plan_start(
             f"Not enough GPU memory next to what is running: about {need_mib} MiB needed, {available} MiB free. "
             f"Making room would stop servers that are answering requests: {names}. Try again when they finish.",
         )
+    if headroom < 0:
+        release += unestimated
     plan["release"] = [o["id"] for o in release]
     names = ", ".join(str(o["mode"] or o["id"]) for o in release)
     return done(
         "conflict",
         f"Not enough GPU memory next to what is running: about {need_mib} MiB needed, {available} MiB free. "
-        f"Releasing {names} would make room.",
+        f"Releasing {names} {'should' if headroom < 0 else 'would'} make room.",
     )

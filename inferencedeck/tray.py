@@ -145,7 +145,7 @@ class ApiClient:
         return self.request("/api/start", {"mode": mode, **options}, timeout=TIMEOUTS["start"])
 
     def switch(self, mode: str) -> dict[str, Any]:
-        return self.request("/api/switch", {"mode": mode}, timeout=SWITCH_TIMEOUT_SECONDS)
+        return self.request("/api/switch", {"mode": mode, "exclusive": True}, timeout=SWITCH_TIMEOUT_SECONDS)
 
     def plan(self, mode: str, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
         body = {"mode": mode, **({"overrides": overrides} if overrides else {})}
@@ -389,9 +389,11 @@ class TrayController:
 
     def refresh(self, details: bool = False) -> None:
         now = time.monotonic()
-        due = details or self._details_at is None or now >= self._details_at + DETAIL_SECONDS or not self.state.profiles
-        self.state = fetch_state(self.api, None if due else self.state.profiles)
+        due = details or self._details_at is None or now >= self._details_at + DETAIL_SECONDS
+        # An empty list is asked for again each time, so a first model shows up at once.
+        self.state = fetch_state(self.api, None if due else self.state.profiles or None)
         if self.state.error:
+            self._details_at = None  # load them again once it answers
             self.gpus = []
             if not self.state.unauthorized and is_tailnet_url(self.base_url):
                 self.details["tailscale"] = tailscale_status()  # the API can't tell us
@@ -443,7 +445,7 @@ class TrayController:
         self.offer = None
 
         def retry(**options: Any) -> Callable[[], None]:
-            return lambda: self._launch(what, lambda: call(**options))
+            return lambda: self._launch(what, lambda **more: call(**{**options, **more}), can_force=can_force)
 
         def work() -> None:
             try:
@@ -511,11 +513,11 @@ class TrayController:
 
     def switch(self, mode: str) -> None:
         """Make a profile the one loaded model, like picking a model in a single-server tray."""
-        if any(s.get("mode") == mode and s.get("running") and not s.get("suspended") for s in self.state.servers) \
-                and not [s for s in self.state.servers if s.get("running") and s.get("mode") != mode]:
+        loaded = any(s.get("mode") == mode and s.get("running") and not s.get("suspended") for s in self.state.servers)
+        if loaded and not [s for s in self.state.servers if s.get("running") and s.get("mode") != mode]:
             return  # already the only one loaded
         self.notify(f"Switching to {mode}…")
-        self._launch(mode, lambda: self.api.switch(mode), check=mode, can_force=False)
+        self._launch(mode, lambda: self.api.switch(mode), check=None if loaded else mode, can_force=False)
 
     def start_last(self) -> None:
         last = last_server(self.state)

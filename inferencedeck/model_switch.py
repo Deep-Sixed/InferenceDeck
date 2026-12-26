@@ -86,20 +86,26 @@ def switch_to(
     model_dirs: list[str | Path] | None = None,
     *,
     drain_timeout: float = DRAIN_TIMEOUT_SECONDS,
+    exclusive: bool = False,
     busy: Callable[[], dict[str, int]] = busy_servers,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Make ``mode`` the one running local server, without cutting off gateway requests."""
+    """Make ``mode`` the one running local server, without cutting off gateway requests.
+
+    If ``mode`` is already loaded next to others, they are left alone unless
+    ``exclusive``: a gateway only needs the model up, a person picking a model
+    in the tray wants it to be the only one.
+    """
 
     if not mode:
         return {"success": False, "error": "mode is required"}
     with switch_lock():
         current = sm.list_servers()
         ready = _ready(current, mode)
-        if ready:
+        if ready and not exclusive:
             return {"success": True, "server": ready, "released": [], "switched": False}
-        if not _paused(current, mode):
+        if not ready and not _paused(current, mode):
             # What restore/start would launch, prepared now: a profile that can't
             # launch must not cost the servers that are running.
             spec = (_parked(current, mode) or {}).get("restart") or {}

@@ -54,6 +54,15 @@ class MenuTests(MenuCase):
         models["Qwen — qwen.gguf (4.0 GB)"].action()  # already loaded, alone
         self.api.switch.assert_called_once()
 
+    def test_picking_a_loaded_model_beside_another_makes_it_the_only_one(self) -> None:
+        self.make([RUNNING, OTHER])
+        self.sub("Model")["Qwen — qwen.gguf (4.0 GB)"].action()
+        self.api.switch.assert_called_once_with("qwen")
+        self.api.plan.assert_not_called()  # it is loaded: nothing to fit
+        with mock.patch.object(tray.ApiClient, "request") as request:
+            tray.ApiClient().switch("qwen")
+        self.assertEqual(request.call_args.args, ("/api/switch", {"mode": "qwen", "exclusive": True}))
+
     def test_models_larger_than_the_gpu_are_marked(self) -> None:
         self.make()
         self.c.gpus = [{"name": "3060 Ti", "vram_total_bytes": 8 * GIB, "vram_used_bytes": GIB}]
@@ -166,6 +175,27 @@ class OfferTests(MenuCase):
         self.api.start.assert_called_with("gemma", release_conflicts=True)
         self.assertIsNone(self.c.offer)
 
+    def test_a_second_decision_after_the_first_still_works(self) -> None:
+        self.make([RUNNING], remotes=[])
+        conflict = tray.ApiError("no room", 409, {"reason": "vram_conflict", "vram_plan": {}})
+        self.api.plan.return_value = {"success": True, "vram_plan": {"status": "too_big"}}
+        self.api.start.side_effect = [conflict, tray.ApiError("busy", 409, {"reason": "vram_busy", "vram_plan": {}}), {"success": True}]
+        self.c.start("gemma")
+        dict(self.c.offer.choices)["Start here anyway"]()
+        dict(self.c.offer.choices)["Release the other models and start"]()
+        dict(self.c.offer.choices)["Start anyway"]()
+        self.api.start.assert_called_with("gemma", release_conflicts=True, force=True)
+        self.assertIsNone(self.c.offer)
+
+    def test_a_forced_switch_is_never_offered_what_a_switch_cannot_do(self) -> None:
+        self.make([RUNNING], remotes=[])
+        self.api.plan.return_value = {"success": True, "vram_plan": {"status": "too_big"}}
+        self.api.switch.side_effect = tray.ApiError("no room", 409, {"reason": "vram_conflict", "vram_plan": {}})
+        self.c.switch("big-12b")
+        dict(self.c.offer.choices)["Start here anyway"]()
+        self.assertIsNone(self.c.offer)
+        self.assertEqual(self.notes[-1], "no room")
+
     def test_a_busy_gpu_never_offers_to_release(self) -> None:
         self.make([RUNNING], remotes=[])
         self.api.action.side_effect = tray.ApiError("busy", 409, {"reason": "vram_busy", "vram_plan": {}})
@@ -216,6 +246,25 @@ class RefreshTests(MenuCase):
         self.assertEqual(self.api.detail.call_count, len(tray.DETAIL_PATHS))
         self.assertEqual(set(self.c.details), set(tray.DETAIL_PATHS) - {"tailscale"})
         self.assertEqual(self.c.state.profiles, [QWEN])
+
+    def test_without_models_only_the_model_list_is_asked_for_again(self) -> None:
+        self.make()
+        del self.c.refresh
+        self.api.status.return_value = {"servers": []}
+        self.api.profiles.side_effect = [[], [], [QWEN]]
+        self.api.remotes.return_value = []
+        self.api.telemetry.return_value = {"gpus": []}
+        self.api.detail.return_value = {}
+        with mock.patch.object(tray.ApiClient, "healthy", return_value=False):
+            for _ in range(4):
+                self.c.refresh()
+            self.assertEqual(self.api.detail.call_count, len(tray.DETAIL_PATHS))
+            self.assertEqual(self.c.state.profiles, [QWEN])
+            self.api.status.side_effect = [tray.ApiError("down"), {"servers": []}]
+            self.api.profiles.side_effect = [[QWEN]]
+            self.c.refresh()
+            self.c.refresh()  # back up: load everything again
+        self.assertEqual(self.api.detail.call_count, 2 * len(tray.DETAIL_PATHS))
 
 
 if __name__ == "__main__":
