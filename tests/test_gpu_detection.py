@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from inferencedeck import hardware
@@ -24,6 +26,19 @@ def os_row(name: str, backend: str, bus: str | None = None, vendor: str = "NVIDI
         "pci_bus_id": hardware.normalize_pci_bus_id(bus), "integrated": False,
         "acceleration_backend": "cuda" if vendor == "NVIDIA" else "vulkan", "vram_total_bytes": None,
     }
+
+
+class FindNvidiaSmiTests(unittest.TestCase):
+    def test_wsl_copy_is_used_when_it_is_not_on_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "nvidia-smi"
+            with mock.patch.object(hardware, "WSL_NVIDIA_SMI", str(tool)), \
+                    mock.patch.object(hardware.shutil, "which", return_value=None) as which:
+                self.assertIsNone(hardware.find_nvidia_smi())
+                tool.touch(mode=0o755)
+                self.assertEqual(hardware.find_nvidia_smi(), str(tool))
+                which.return_value = "/usr/bin/nvidia-smi"
+                self.assertEqual(hardware.find_nvidia_smi(), "/usr/bin/nvidia-smi")
 
 
 class DedupeGpusTests(unittest.TestCase):

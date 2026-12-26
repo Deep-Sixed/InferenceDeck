@@ -300,8 +300,20 @@ def detect_cpu() -> dict[str, Any]:
     }
 
 
+# WSL mounts the Windows driver's tools here. Login shells have it on PATH, but
+# systemd services and remote desktop sessions often don't.
+WSL_NVIDIA_SMI = "/usr/lib/wsl/lib/nvidia-smi"
+
+
+def find_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi") or shutil.which("nvidia-smi.exe")
+    if found:
+        return found
+    return WSL_NVIDIA_SMI if os.access(WSL_NVIDIA_SMI, os.X_OK) else None
+
+
 def _nvidia_smi_gpus() -> list[dict[str, Any]]:
-    binary = shutil.which("nvidia-smi") or shutil.which("nvidia-smi.exe")
+    binary = find_nvidia_smi()
     if not binary:
         return []
     result = _run(
