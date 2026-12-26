@@ -367,13 +367,13 @@ def inference_stats(server: dict[str, Any], now: float) -> dict[str, Any]:
 
 
 def latest_benchmarks() -> list[dict[str, Any]]:
-    """The most recent benchmark per profile."""
+    """The most recent benchmark per profile on this machine (so none from Colab)."""
     from .benchmark import load_benchmark_results
 
     latest: dict[str, dict[str, Any]] = {}
     for result in load_benchmark_results():
         mode = result.get("mode")
-        if mode and str(result.get("created_at") or "") >= str(latest.get(mode, {}).get("created_at") or ""):
+        if mode and result.get("location") != "colab" and str(result.get("created_at") or "") >= str(latest.get(mode, {}).get("created_at") or ""):
             latest[mode] = result
     return [
         {

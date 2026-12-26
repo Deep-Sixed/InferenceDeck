@@ -81,6 +81,7 @@ CONFIG_SCHEMA: dict[str, Any] = {
         "concurrent_vram_check": {"enum": ["block", "warn", "off"]},
         "gateway_model_switching": {"type": "boolean", "description": "Load the profile a gateway request names."},
         "gateway_placement": {"type": "boolean", "description": "Order gateway targets sharing a name by fleet placement."},
+        "runnerpool_command": {**_STRING_LIST, "description": "Command that runs RunnerPool's runnerpoold, for Colab benchmarks; empty = off."},
         "telemetry_sample_seconds": {**_NON_NEGATIVE, "description": "Seconds between telemetry samples; 0 = history off."},
         "telemetry_retention_days": _POSITIVE,
         "otlp_endpoint": {"type": "string", "description": "OTLP/HTTP endpoint for OpenTelemetry export; empty = off."},

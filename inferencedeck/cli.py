@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .backends import detect_all
+from .colab import run_colab_benchmark
 from .config import AppConfig
 from .config_check import SCHEMAS, check_all, format_report
 from .hf_download import download_model, repo_gguf_listing
@@ -108,6 +109,22 @@ def pull_command(args: argparse.Namespace) -> int:
     return 0 if result.get("success") else 2
 
 
+def colab_benchmark_command(args: argparse.Namespace) -> int:
+    result = run_colab_benchmark(
+        args.repo_id,
+        quant=args.quant,
+        pattern=args.pattern,
+        revision=args.revision,
+        gpu=args.gpu,
+        high_mem=args.high_mem,
+        ctx_size=args.ctx,
+        max_minutes=args.max_minutes,
+        force=args.force,
+    )
+    print(json.dumps(result, indent=2 if args.pretty else None, sort_keys=args.pretty))
+    return 0 if result.get("success") else 2
+
+
 def updates_command(args: argparse.Namespace) -> int:
     config = AppConfig.load()
     root = Path(args.project_root).expanduser() if args.project_root else None
@@ -197,6 +214,21 @@ def main(argv: list[str] | None = None) -> int:
     pull_parser.add_argument("--dry-run", action="store_true", help="Show what would be downloaded.")
     pull_parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
     pull_parser.set_defaults(func=pull_command)
+
+    colab_parser = subparsers.add_parser(
+        "colab-benchmark", help="Benchmark a Hugging Face GGUF on a Colab GPU through RunnerPool (uses compute units)."
+    )
+    colab_parser.add_argument("repo_id", help="Public Hugging Face repo, e.g. Qwen/Qwen3-32B-GGUF.")
+    colab_parser.add_argument("--quant", help="Quant to run, e.g. Q4_K_M.")
+    colab_parser.add_argument("--pattern", help="Filename glob, e.g. '*UD-Q4_K_XL*'.")
+    colab_parser.add_argument("--revision", default="main")
+    colab_parser.add_argument("--gpu", default="T4", help="Colab GPU: T4 (default), L4, A100, ...")
+    colab_parser.add_argument("--high-mem", action="store_true", help="Ask for Colab's high-memory machine.")
+    colab_parser.add_argument("--ctx", type=int, default=8192, help="Context size (default 8192).")
+    colab_parser.add_argument("--max-minutes", type=int, default=20, help="Stop and release the GPU after this long (default 20).")
+    colab_parser.add_argument("--force", action="store_true", help="Run even if the model looks too large for the GPU.")
+    colab_parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    colab_parser.set_defaults(func=colab_benchmark_command)
 
     updates_parser = subparsers.add_parser(
         "updates", help="Compare installed runtime versions with their latest upstream releases."

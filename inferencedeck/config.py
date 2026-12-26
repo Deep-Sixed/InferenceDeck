@@ -97,6 +97,9 @@ class AppConfig:
     # With fleet_peers set, order gateway targets that share a model name by where
     # the model runs best (loaded first). False keeps plain catalog order.
     gateway_placement: bool = True
+    # The command that runs RunnerPool's runnerpoold, for benchmarks on Colab GPUs
+    # (colab.py), e.g. ["sudo", "-n", "runnerpoold"]; empty turns them off.
+    runnerpool_command: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "AppConfig":
