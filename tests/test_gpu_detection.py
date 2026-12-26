@@ -116,6 +116,56 @@ class DedupeGpusTests(unittest.TestCase):
         self.assertEqual(gpus[1]["vram_free_bytes"], 23000 * 1024 * 1024)
 
 
+class NvidiaBandwidthTests(unittest.TestCase):
+    def smi_bandwidth(self, name: str, max_clock: str, current_clock: str = "405") -> dict:
+        out = f"0, {name}, 24576, 24000, 580.82, {current_clock}, {max_clock}, 00000000:01:00.0\n"
+        with mock.patch.object(hardware.shutil, "which", return_value="nvidia-smi"), \
+                mock.patch.object(hardware, "_run", return_value=subprocess.CompletedProcess([], 0, stdout=out, stderr="")):
+            return hardware._nvidia_smi_gpus()[0]
+
+    def test_bandwidth_matches_published_figures(self) -> None:
+        # (name and max memory clock as nvidia-smi prints them, published GB/s)
+        for name, clock, expected in [
+            ("NVIDIA A100-SXM4-40GB", "1215", 1555),
+            ("NVIDIA L4", "6251", 300),
+            ("Tesla T4", "5001", 320),
+            ("NVIDIA GeForce RTX 4090", "10501", 1008),
+            ("NVIDIA GeForce RTX 4070 Ti", "10501", 504),
+            ("NVIDIA GeForce RTX 3060 Ti", "7001", 448),
+            ("Quadro M3000M", "2505", 160),
+        ]:
+            with self.subTest(name):
+                gpu = self.smi_bandwidth(name, clock)
+                self.assertAlmostEqual(gpu["vram_bandwidth_gbps"], expected, delta=expected * 0.01)
+
+    def test_missing_clocks_leave_bandwidth_unknown(self) -> None:
+        gpu = self.smi_bandwidth("NVIDIA A100-SXM4-40GB", "[N/A]", "[N/A]")
+        self.assertIsNone(gpu["vram_data_rate_mts"])
+        self.assertIsNone(gpu["vram_bandwidth_gbps"])
+
+    def test_bus_width_matches_whole_product_names(self) -> None:
+        for name, expected in [
+            ("NVIDIA A100 80GB PCIe", 5120),
+            ("NVIDIA RTX A1000", None),
+            ("NVIDIA L40S", 384),
+            ("NVIDIA A10G", 384),
+            ("NVIDIA GeForce RTX 4070 Ti SUPER", 256),
+            ("NVIDIA GeForce RTX 4070", 192),
+            ("NVIDIA GeForce RTX 4070 Laptop GPU", 128),
+            ("NVIDIA GeForce RTX 2070 with Max-Q Design", 256),
+            ("NVIDIA RTX A5000 Laptop GPU", None),
+            ("NVIDIA Corporation GA104 [GeForce RTX 3060 Ti]", 256),
+            ("Tesla K80", None),
+            ("", None),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(hardware._nvidia_bus_width_from_name(name), expected)
+
+    def test_lspci_uses_the_same_widths(self) -> None:
+        name = "NVIDIA Corporation GA100 [A100 SXM4 40GB]"
+        self.assertEqual(hardware._linux_lspci_bus_width("01", name, "NVIDIA"), 5120)
+
+
 class MultiGpuFitTests(unittest.TestCase):
     MODEL = {"name": "big-70B", "params_b": 70, "quant": "Q4_K_M", "size_bytes": 32 * GIB}
 
